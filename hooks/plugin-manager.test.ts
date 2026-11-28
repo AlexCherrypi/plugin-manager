@@ -608,6 +608,18 @@ describe('reload', () => {
     expect(seen.slash).toEqual(['reload-plugins'])
   })
 
+  test('without the engine\'s markers, a scheduled reload counts what is installed then as loaded', async ($, on) => {
+    const { seen, clock } = world(on, { noMarkers: true })
+    await $.session.start({ cwd: '/' } as never)
+    await call($, 'update', { plugin: 'limit-bars' })
+    await call($, 'reload')
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.slash).toEqual(['reload-plugins'])
+    expect(seen.prompts[0]).not.toContain('Still not loaded as installed')
+    expect(String((await call($, 'status')).result)).not.toContain('limit-bars@wemotion – this session')
+  })
+
   test('a reload the engine does not do is told with its answer and what is still not loaded', async ($, on) => {
     const { seen, clock } = world(on)
     seen.reloadFails = "/reload-plugins isn't available over a remote connection in this session."

@@ -567,6 +567,12 @@ async function takeSnapshot($: EngineInterface): Promise<void> {
   await safe(async () => $.state.set(LOADED, { owner: await owner($), at: await now($), reloading: false, plugins }))
 }
 
+// A reload is under way: a fresh copy of this module takes a new snapshot at its start.
+async function markReloading($: EngineInterface): Promise<void> {
+  const kept = await keptLoaded($)
+  if (kept) await safe(() => $.state.set(LOADED, { ...kept, reloading: true }))
+}
+
 // ---------------------------------------------------------------- The report
 
 function relate(base: { version: string | null; sha: string | null }, other: { version: string | null; sha: string | null }, known: Record<string, string>): Relation {
@@ -1507,7 +1513,16 @@ async function runReload($: EngineInterface): Promise<void> {
   const commands = commandsOf(running)
   const before = commands.includes(RELOAD_COMMAND) ? ((await safe(() => gather($))) ?? null) : null
   const ran: Ran[] = []
-  for (const command of commands) ran.push(await slash($, command))
+  for (const command of commands) {
+    // Where the markers cannot be read, the snapshot is what counts as loaded. It is taken
+    // here as well as in the command.run hook: an engine that does not pass this plugin's
+    // own command through its hooks would leave it as it was.
+    const plugins = command === RELOAD_COMMAND
+    if (plugins) await markReloading($)
+    const r = await slash($, command)
+    if (plugins && r.failed === null) await takeSnapshot($)
+    ran.push(r)
+  }
   await deliver($, running, { ran, before })
 }
 
@@ -1732,8 +1747,7 @@ export const register: Register = (on, options) => {
 
   // Any /reload-plugins – this plugin's or the person's – loads what is installed now.
   on('command.run', { command: RELOAD_COMMAND }, async ($, e, next) => {
-    const kept = await keptLoaded($)
-    if (kept) await safe(() => $.state.set(LOADED, { ...kept, reloading: true }))
+    await markReloading($)
     const r = await next(e)
     await takeSnapshot($)
     lastCheckAt = Number.NEGATIVE_INFINITY
