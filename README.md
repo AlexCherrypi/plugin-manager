@@ -15,7 +15,7 @@ Made for teams where installed plugins quietly fall behind.
 | `update` | One plugin, a marketplace's plugins, or all. Fetches the marketplaces concerned first. |
 | `install` | Installs a plugin from an approved, already configured marketplace. |
 | `switch_source` | Makes a plugin come from another marketplace: installs or enables it there, then disables the source active so far (it stays installed). |
-| `reload` | Schedules `/reload-plugins` for the end of the turn, then sends Claude what is loaded now and its `resumePrompt`, so it carries on. |
+| `reload` | Schedules `/reload-plugins` for the end of the turn, then sends Claude what is loaded now and its `resumePrompt`, so it carries on. `what: "skills"` schedules `/reload-skills` instead – it picks up skills added or changed on disk during the session – and `what: "both"` runs the two. |
 | `note` | Reads or sets a marketplace's note. Claude sets one only when you ask; you get a toast. |
 | `add_marketplace` | Adds a marketplace (`owner/repo` on GitHub, or an https URL) when you ask for it. One Claude added is **not approved** until you approve it, so nothing is installed from it before; you get a toast that says how. |
 
@@ -74,7 +74,8 @@ of its plugins are installed, how many are behind, need a reload or are not inst
 under it whether Claude may change plugins there, when it was last fetched and the start of
 your note. A row is one button: click it, press its number, or move to it with Tab or the
 arrows and press Enter. Below the list: **Fetch marketplaces** (`r`), **Update all** (`u`),
-**Reload plugins** (`l`) and a field to **add a marketplace**.
+**Reload plugins** (`l`), **Reload skills** (`s`, runs `/reload-skills`) and a field to
+**add a marketplace**.
 
 *A marketplace's page* lists its plugins with their state (`✓` current, `↑` behind, `⟳`
 installed but not loaded, `○` disabled, `+` not installed) and has the buttons **Model may
