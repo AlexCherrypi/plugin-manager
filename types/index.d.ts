@@ -47,12 +47,27 @@ export type PaneMarket = {
   plugins: PanePlugin[]
 }
 
+// What the pane says is going on, and how its last action ended.
+export type PaneActivity = {
+  // The step that runs now ("Updating ctm@wemotion (3/15)"); '' none.
+  now: string
+  // The marketplace and the plugin (name@marketplace) it works on; '' none.
+  market: string
+  plugin: string
+  // Counts up while a step runs: the mark that moves.
+  frame: number
+  // How the last action from the pane ended; '' none yet.
+  last: string
+  lastFailed: boolean
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'plugin-manager': {
       pane: Shaped<PaneMarket[]>
       // The marketplace whose page the pane shows; '' the list.
       view: Shaped<string>
+      activity: Shaped<PaneActivity>
       reload: KeptReload | null
       loaded: KeptLoaded | null
     }

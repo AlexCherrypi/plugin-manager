@@ -1,6 +1,6 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { EngineInterface, On } from 'claude-code'
 
 const NOW = Date.parse('2026-11-28T09:00:00.000Z')
 const MINUTE = 60_000
@@ -120,6 +120,8 @@ function world(on: On, opts: WorldOpts = {}) {
     reloadFails: null as string | null,
     // The engine refuses /reload-skills.
     skillsFail: false,
+    // Called while a CLI run is under way, with the engine as the plugin's hooks see it.
+    onRun: null as ((inner: EngineInterface, argv: readonly string[]) => Promise<void>) | null,
   }
   // The engine's markers: this process loaded these version folders. ctm was updated by
   // another session since: 0.14.0 is loaded, 0.16.0 installed.
@@ -154,7 +156,8 @@ function world(on: On, opts: WorldOpts = {}) {
   on('session.id', () => ({ value: 'sess-1' }) as never)
 
   // `claude plugin …`, changing the files as the real CLI does.
-  on('process.run', (_$, e) => {
+  on('process.run', async (_$, e) => {
+    await seen.onRun?.(_$, e.argv)
     seen.commands.push([...e.argv])
     const done = (exitCode: number, stdout = '', stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } }) as never
     const [, , verb = '', a = '', b = ''] = e.argv
@@ -294,7 +297,7 @@ describe('status', () => {
     expect(text).toContain('wemotion: marketplace fetched')
     expect(text).toContain('Not fetched (not approved): claude-plugins-official')
     expect(text).toContain('updated 0 min ago')
-    expect(text).toContain('• ctm@synced (synced, enabled) – "ctm@synced" from claude.ai not loaded')
+    expect(text).toContain('• synced from claude.ai, not loaded – the plugin of the same name on this machine takes precedence (1): ctm')
     expect(text).not.toContain('builtin')
     // Every program is run by its argument vector, through the session's own executable.
     expect(seen.commands.every(c => c[0] === 'claude' && c[1] === 'plugin')).toBe(true)
@@ -852,6 +855,38 @@ describe('the pane: the marketplaces, then one of them', () => {
     expect(changes(seen)).toEqual(['plugin marketplace update wemotion', 'plugin update limit-bars@wemotion'])
     expect(await ui.find({ type: 'Text', text: /↑ limit-bars/ } as never)).toBeFalsy()
     expect(String((await command($, 'pane nowhere')).text)).toContain('No marketplace "nowhere"')
+    await ui.unmount()
+  })
+
+  test('it says which step runs, on what, and how the action ended; a tool does not wait behind it', async ($, on) => {
+    const { seen } = world(on, { pane: true })
+    // While the CLI runs: what the pane says, and what a tool of the model's answers.
+    const during: string[] = []
+    const denied: string[] = []
+    let ui: Awaited<ReturnType<typeof $.ui.mount>> | null = null
+    seen.onRun = async (_inner, argv) => {
+      if (!ui || (argv[2] !== 'update' && argv[2] !== 'marketplace')) return
+      const line = (await ui.find({ type: 'Text', text: /…$/ } as never)) as Found | undefined
+      const row = (await ui.find({ type: 'Button', key: 'market:wemotion' } as never)) as Found | undefined
+      during.push(`${line?.text ?? '-'} | ${row?.text ?? '-'}`)
+      denied.push(String((await call($, 'update', { all: true })).deny))
+    }
+    await $.session.start({ cwd: '/' } as never)
+    await command($, '')
+    ui = await $.ui.mount(PANE as never)
+    expect(await ui.find({ type: 'Text', text: /^Nothing is running\.$/ } as never)).toBeTruthy()
+    await ui.press({ key: 'update-all' } as never)
+    // The line names the step, the row of the marketplace it runs on carries the moving mark.
+    expect(during[0]).toMatch(/^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Fetching the marketplace wemotion … \| wemotion .* [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]$/)
+    expect(during[1]).toMatch(/Updating limit-bars@wemotion.* … \| wemotion .* [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]$/)
+    expect(denied[0]).toContain('another change is running right now (Fetching the marketplace wemotion)')
+    // Nothing of the tool's ran: the person's update alone.
+    expect(changes(seen)).toEqual(['plugin marketplace update wemotion', 'plugin update limit-bars@wemotion'])
+    // Afterwards the step is gone and the line says how it ended.
+    const line = (await ui.find({ type: 'Text', text: /^[✓✗] / } as never)) as Found
+    expect(line?.text).toMatch(/^✓ .*limit-bars@wemotion/)
+    expect(await ui.find({ type: 'Text', text: /^Nothing is running\.$/ } as never)).toBeUndefined()
+    expect(String((await call($, 'update', { all: true })).result)).toBeTruthy()
     await ui.unmount()
   })
 

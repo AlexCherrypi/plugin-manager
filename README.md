@@ -22,6 +22,11 @@ Made for teams where installed plugins quietly fall behind.
 A short section in the system prompt explains them. Claude never removes a marketplace,
 and never uninstalls: a switch disables the old source.
 
+Changes run one at a time. While one runs – yours from the pane, or Claude's –
+`update`, `install` and `switch_source` do not wait behind it but answer at once that
+another change is running, and which step; `status` with `refresh: true` reads without
+fetching and says so. Claude calls again when it is done.
+
 ## Hints, unasked
 
 At the first prompt of a session and then at most every `hintIntervalMinutes` (60), the
@@ -82,6 +87,13 @@ installed but not loaded, `○` disabled, `+` not installed) and has the buttons
 install and update from here: yes/no** (`m`), **Fetch and update its plugins** (`u`),
 **Install the missing** (`i`) and the note as a field. Esc goes back to the list; on the
 list it closes the pane. Where no surface draws a pane, `/plugin-manager` prints the status.
+
+A **line at the top** of both pages says what is happening: while a change runs, the step
+with a moving mark (`⠹ Updating ctm@wemotion (3/15) …`), and the same mark on the
+marketplace's or plugin's row; afterwards how it ended (`✓ …`, or `✗ …` in red), until the
+next change. The CLI tells no progress of its own, so the mark shows that something runs,
+the count where the change knows it. A key pressed while a change runs waits behind it and
+says so.
 
 Mouse clicks reach the pane in a terminal only in fullscreen mode (`"tui": "fullscreen"` in
 the settings); the keys work everywhere.

@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
-import type { KeptLoaded, KeptReload, PaneMarket, PanePlugin } from '../types'
+import type { KeptLoaded, KeptReload, PaneActivity, PaneMarket, PanePlugin } from '../types'
 import { langOf, msg } from './i18n'
 import type { Lang } from './i18n'
 
@@ -211,9 +211,75 @@ function parentDir(p: string): string {
 }
 
 function serial<T>(fn: () => Promise<T>): Promise<T> {
-  const run = queue.then(fn, fn)
+  queued++
+  const run = queue.then(fn, fn).finally(() => {
+    queued--
+    // The queue ran empty: nothing runs any more; the mark's next move takes the line away.
+    if (queued === 0) {
+      progress = null
+      acting = ''
+    }
+  })
   queue = run.catch(() => undefined)
   return run
+}
+
+// ---------------------------------------------------------------- What runs right now
+
+// The pane says which step runs and on what, with a mark that moves: a change is a row of
+// CLI runs that each take seconds, and none of them tells how far it is.
+const IDLE: PaneActivity = { now: '', market: '', plugin: '', frame: 0, last: '', lastFailed: false }
+const paneActivity = atom({ plugin: 'plugin-manager', key: 'activity' } as const, IDLE, { shape: 'activity-1' })
+const ACT_FRAME_MS = 400
+const ACT_MAX_MS = CLI_TIMEOUT_MS + MINUTE // a step said longer than this was lost: the line clears itself
+
+let queued = 0 // changes running or waiting in the queue
+let acting = '' // the step the pane names now; '' none
+let actingAt = 0
+let actTimer: { cancel: () => void } | null = null
+let progress: { at: number; of: number } | null = null // "3/15" behind the step, where a change knows it
+
+async function say($: EngineInterface, text: string, market = '', plugin = ''): Promise<void> {
+  acting = progress && text ? `${text} (${progress.at}/${progress.of})` : text
+  actingAt = await now($)
+  const said = acting
+  await safe(() => update($, paneActivity, a => ({ ...a, now: said, market, plugin })))
+  if (said && !actTimer) animate($)
+}
+
+function animate($: EngineInterface): void {
+  actTimer = $.clock.after(ACT_FRAME_MS, () => {
+    actTimer = null
+    void safe(async () => {
+      if (!acting || (await now($)) - actingAt > ACT_MAX_MS) return say($, '')
+      await update($, paneActivity, a => ({ ...a, frame: a.frame + 1 }))
+      if (acting && !actTimer) animate($)
+    })
+  })
+}
+
+// How the last action from the pane ended; it stays until the next one.
+async function sayDone($: EngineInterface, text: string, failed = false): Promise<void> {
+  await safe(() => update($, paneActivity, a => ({ ...a, last: text, lastFailed: failed })))
+}
+
+// A CLI run as the pane names it; null: not worth a line (a look at what is installed).
+function stepOf(args: readonly string[], lang: Lang): { text: string; market: string; plugin: string } | null {
+  const [verb = '', a = '', b = ''] = args
+  if (verb === 'marketplace' && a === 'update') return { text: msg(lang, 'actFetching')(b), market: b, plugin: '' }
+  if (verb === 'marketplace' && a === 'add') return { text: msg(lang, 'actAdding')(b), market: '', plugin: '' }
+  const market = a.includes('@') ? a.slice(a.lastIndexOf('@') + 1) : ''
+  if (verb === 'update') return { text: msg(lang, 'actUpdating')(a), market, plugin: a }
+  if (verb === 'install') return { text: msg(lang, 'actInstalling')(a), market, plugin: a }
+  if (verb === 'enable' || verb === 'disable') return { text: msg(lang, verb === 'enable' ? 'actEnabling' : 'actDisabling')(a), market, plugin: a }
+  return null
+}
+
+// What a tool says instead of waiting behind a change that runs: a hook that waits minutes
+// is ended by the engine, and the model then knows nothing.
+function busyNote(): string | null {
+  if (queued === 0) return null
+  return `another change is running right now${acting ? ` (${acting})` : ''} – the user's or yours. Call again when it is done; ${T_STATUS} shows what is installed meanwhile.`
 }
 
 async function now($: EngineInterface): Promise<number> {
@@ -728,6 +794,8 @@ const CLI_VERBS = new Set(['list', 'install', 'update', 'enable', 'disable'])
 async function cli($: EngineInterface, args: readonly string[], timeoutMs = CLI_TIMEOUT_MS): Promise<{ ok: boolean; text: string; stdout: string }> {
   const isMarketUpdate = args[0] === 'marketplace' && (args[1] === 'update' || args[1] === 'add') && args.length === 3
   if (!isMarketUpdate && !CLI_VERBS.has(args[0] ?? '')) throw new Error(`plugin manager does not run "claude plugin ${args[0] ?? ''}"`)
+  const step = stepOf(args, userLang)
+  if (step) await say($, step.text, step.market, step.plugin)
   try {
     const r = await $.process.run([await claudeExe($), 'plugin', ...args], { timeoutMs })
     const ok = r.exitCode === 0
@@ -750,28 +818,35 @@ async function otherSources($: EngineInterface, r: Report): Promise<string[]> {
   }
   const known = new Set(r.rows.map(x => x.id))
   const out: string[] = []
+  const shadowed: string[] = [] // synced from claude.ai, a local plugin of the same name is loaded instead
   for (const p of Array.isArray(doc) ? doc : []) {
     if (!isObject(p)) continue
     const id = str(p.id)
     if (!id || known.has(id) || id.endsWith('@builtin') || id.endsWith('@inline')) continue
     const notes = Array.isArray(p.notes) ? p.notes.filter((n): n is string => typeof n === 'string') : []
+    if (id.endsWith('@synced') && notes.some(n => n.includes('takes precedence'))) {
+      shadowed.push(id.slice(0, -'@synced'.length))
+      continue
+    }
     const version = str(p.version)
     out.push(oneLine(`${id}${version && version !== 'unknown' ? ` ${version}` : ''} (${str(p.scope) ?? 'scope unknown'}, ${p.enabled === true ? 'enabled' : 'disabled'})${notes.length ? ` – ${notes.join(' ')}` : ''}`, 400))
   }
+  if (shadowed.length) out.push(oneLine(`synced from claude.ai, not loaded – the plugin of the same name on this machine takes precedence (${shadowed.length}): ${shadowed.join(', ')}`, 900))
   return out
 }
 
 // Fetches marketplaces from their sources; one at most every REFRESH_GAP_MS.
 async function refreshMarkets($: EngineInterface, names: readonly string[], lang: Lang): Promise<string[]> {
   const lines: string[] = []
-  for (const name of names) {
-    if (!NAME.test(name)) continue
-    const at = await now($)
-    if (at - (lastRefresh.get(name) ?? Number.NEGATIVE_INFINITY) < REFRESH_GAP_MS) continue
+  const at = await now($)
+  const due = names.filter(name => NAME.test(name) && at - (lastRefresh.get(name) ?? Number.NEGATIVE_INFINITY) >= REFRESH_GAP_MS)
+  for (const [i, name] of due.entries()) {
+    progress = due.length > 1 ? { at: i + 1, of: due.length } : null
     const res = await cli($, ['marketplace', 'update', name])
     if (res.ok) lastRefresh.set(name, at)
     lines.push(res.ok ? msg(lang, 'opRefreshed')(name) : msg(lang, 'opRefreshFailed')(name, res.text))
   }
+  progress = null
   return lines
 }
 
@@ -833,15 +908,20 @@ async function updatePlugins($: EngineInterface, target: Target, by: 'model' | '
 
   const mid = await gather($)
   const said = new Map<string, { ok: boolean; text: string }>()
-  for (const row of open) {
+  const due = open.flatMap(row => {
     const fresh = mid.rows.find(x => x.id === row.id)
-    if (!fresh || !NAME.test(fresh.name) || !NAME.test(fresh.market)) continue
+    if (!fresh || !NAME.test(fresh.name) || !NAME.test(fresh.market)) return []
     if (fresh.state === 'current') {
       lines.push(t('opCurrent')(fresh.id, what(fresh.version, fresh.sha, lang)))
-      continue
+      return []
     }
+    return [fresh]
+  })
+  for (const [i, fresh] of due.entries()) {
+    progress = due.length > 1 ? { at: i + 1, of: due.length } : null
     said.set(fresh.id, await cli($, ['update', fresh.id]))
   }
+  progress = null
 
   const after = said.size > 0 ? await gather($) : mid
   const changed: string[] = []
@@ -958,6 +1038,7 @@ let paneMarkets = 0
 let panePlugins = new Map<string, number>()
 const PANE_COLUMNS = 84
 const PANE_MAX_ROWS = 40
+const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
 const PANE_MISSING_SHOWN = 8
 
 function paneData(r: Report, lang: Lang): PaneMarket[] {
@@ -1011,7 +1092,7 @@ async function showView($: EngineInterface, name: string): Promise<void> {
 
 // Asks for the rows the page needs; each open sets the pane's size anew.
 async function placePane($: EngineInterface): Promise<boolean> {
-  const wanted = shown ? 13 + (panePlugins.get(shown) ?? 0) : 11 + 3 * Math.max(1, paneMarkets)
+  const wanted = shown ? 16 + (panePlugins.get(shown) ?? 0) : 14 + 3 * Math.max(1, paneMarkets)
   const r = await safe(() => $.ui.open({ id: PANE, title: msg(userLang, 'paneTitle'), focus: true, closeOnEscape: true, rows: Math.min(PANE_MAX_ROWS, wanted), columns: PANE_COLUMNS }))
   return r?.isPlaced === true
 }
@@ -1436,8 +1517,11 @@ export const register: Register = (on, options) => {
   // ---------------------------------------------------------------- The model's tools
 
   on('tool.call', { tool: T_STATUS }, async ($, e) => {
-    const refresh = (e as unknown as { refresh?: unknown }).refresh === true
+    const wanted = (e as unknown as { refresh?: unknown }).refresh === true
     const lines: string[] = []
+    const held = wanted ? busyNote() : null
+    if (held) lines.push(`Not fetched: ${held}`)
+    const refresh = wanted && !held
     if (refresh) {
       const first = await gather($)
       const open = first.markets.filter(m => m.allowed).map(m => m.name)
@@ -1459,6 +1543,8 @@ export const register: Register = (on, options) => {
     const market = typeof input.marketplace === 'string' ? input.marketplace.trim() : ''
     const given = [plugin !== '', market !== '', input.all === true].filter(Boolean).length
     if (given !== 1) return { deny: 'Plugin manager: name exactly one of "plugin", "marketplace" or "all": true.' }
+    const held = busyNote()
+    if (held) return { deny: `Plugin manager: ${held}` }
     const r = await gather($)
     let target: Target
     if (plugin) {
@@ -1485,12 +1571,16 @@ export const register: Register = (on, options) => {
     if (!allowModelChanges) return { deny: CHANGES_OFF }
     const input = e as unknown as { plugin?: unknown; scope?: unknown }
     const scope = typeof input.scope === 'string' && ['user', 'project', 'local'].includes(input.scope) ? input.scope : 'user'
+    const held = busyNote()
+    if (held) return { deny: `Plugin manager: ${held}` }
     return serial(() => installPlugin($, typeof input.plugin === 'string' ? input.plugin.trim() : '', scope))
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'Plugin manager: the install did not run.' }))
 
   on('tool.call', { tool: T_SWITCH }, async ($, e) => {
     if (!allowModelChanges) return { deny: CHANGES_OFF }
     const input = e as unknown as { plugin?: unknown; marketplace?: unknown }
+    const held = busyNote()
+    if (held) return { deny: `Plugin manager: ${held}` }
     return serial(() =>
       switchSource($, typeof input.plugin === 'string' ? input.plugin.trim() : '', typeof input.marketplace === 'string' ? input.marketplace.trim() : ''),
     )
@@ -1678,6 +1768,20 @@ export const register: Register = (on, options) => {
     // Only a terminal has the keys to name.
     const keyed = e.surface === 'terminal'
     const hint = (key: string) => (keyed ? [<Text dimColor>{` (${key})`}</Text>] : [])
+    const act = await read($, paneActivity)
+    const spin = SPIN[act.frame % SPIN.length]!
+    // One place for what runs now, else for how the last action ended.
+    const status = (
+      <Box flexDirection="column" marginTop={1}>
+        {act.now ? (
+          <Text key="activity" color="warning" wrap="truncate-end">{`${spin} ${act.now} …`}</Text>
+        ) : act.last ? (
+          <Text key="activity" {...(act.lastFailed ? { color: 'error' as const } : {})} wrap="wrap" maxLines={2}>{`${act.lastFailed ? '✗' : '✓'} ${act.last}`}</Text>
+        ) : (
+          <Text key="activity" dimColor>{u('paneIdle')}</Text>
+        )}
+      </Box>
+    )
     const focus = (key: string) => void safe(() => $.ui.focus({ requestId: PANE, key }))
     const open = (m: PaneMarket) => async () => {
       await showView($, m.name)
@@ -1692,16 +1796,25 @@ export const register: Register = (on, options) => {
     }
     // A change that runs the CLI: said before and after, one at a time.
     const work = async (fn: () => Promise<string[]>) => {
-      toast($, u('paneWorking'))
+      // At once, before the first look at the files: a key press never goes unanswered.
+      await say($, queued > 0 ? u('actWaiting') : u('actChecking'))
       let lines: string[]
+      let failed = false
       try {
-        lines = await serial(fn)
+        lines = await serial(async () => {
+          if (!acting || acting === u('actWaiting')) await say($, u('actChecking'))
+          return fn()
+        })
       } catch (err) {
+        failed = true
         lines = [u('failed')(errorText(err))]
       }
       lastCheckAt = Number.NEGATIVE_INFINITY
       await safe(() => refreshPane($))
-      toast($, oneLine(lines.join(' · ') || u('paneDone'), 400))
+      const text = oneLine(lines.join(' · ') || u('paneDone'), 400)
+      if (queued === 0) await say($, '')
+      await sayDone($, text, failed)
+      toast($, text)
     }
     const fetchAll = () =>
       work(async () => {
@@ -1718,7 +1831,9 @@ export const register: Register = (on, options) => {
       work(async () => {
         const ok: string[] = []
         const failed: string[] = []
-        for (const name of m.missing.slice(0, MISSING_SHOWN)) {
+        const names = m.missing.slice(0, MISSING_SHOWN)
+        for (const [i, name] of names.entries()) {
+          progress = names.length > 1 ? { at: i + 1, of: names.length } : null
           const res = await installPlugin($, `${name}@${m.name}`, 'user', 'user')
           if ('result' in res) ok.push(name)
           else failed.push(`${name}: ${res.deny}`)
@@ -1755,6 +1870,7 @@ export const register: Register = (on, options) => {
         void safe(async () => {
           const r = await $.command.run({ command: RELOAD_COMMAND, args: '' })
           toast($, oneLine((r.text ?? '').trim() || u('paneDone'), 300))
+          await sayDone($, oneLine((r.text ?? '').trim() || u('paneDone'), 300))
           await tellModel($, `Reloaded the plugins (/${RELOAD_COMMAND}).`)
           await refreshPane($)
         }),
@@ -1764,17 +1880,23 @@ export const register: Register = (on, options) => {
       if (busy) return toast($, u('paneReloadBusy'))
       toast($, u('paneWorking'))
       const r = await slash($, SKILLS_COMMAND)
-      if (r.failed !== null) return toast($, u('toastSkillsFailed')(r.failed))
+      if (r.failed !== null) {
+        await sayDone($, u('toastSkillsFailed')(r.failed), true)
+        return toast($, u('toastSkillsFailed')(r.failed))
+      }
+      await sayDone($, oneLine(r.said || u('paneDone'), 300))
       toast($, oneLine(r.said || u('paneDone'), 300))
       await tellModel($, `Reloaded the skills (/${SKILLS_COMMAND})${r.said ? `: ${oneLine(r.said, 300)}` : '.'}`)
     }
     const add = async (value: string) => {
       if (!value.trim()) return
-      toast($, u('paneWorking'))
+      await say($, u('actAdding')(value.trim()))
       const r = await serial(() => addMarket($, value, 'user', userLang))
       if (r.ok) await tellModel($, `Added the marketplace ${r.name} (${value.trim()}). ${T_STATUS} shows what it offers.`)
       await safe(() => refreshPane($))
       await placePane($)
+      if (queued === 0) await say($, '')
+      await sayDone($, oneLine(r.text, 400), !r.ok)
       toast($, oneLine(r.text, 400))
     }
     const TONE = { behind: 'warning', reload: 'warning' } as const
@@ -1815,11 +1937,12 @@ export const register: Register = (on, options) => {
               ''
             )}
           </Box>
+          {status}
           <Box flexDirection="column" marginTop={1}>
             {m.plugins.length === 0 && <Text dimColor>{u('paneNoPlugins')}</Text>}
             {m.plugins.map(p => (
               <Text key={`plugin:${p.id}`} wrap="truncate-end">
-                {p.tone === 'ok' ? <Text color="success">{MARK.ok}</Text> : p.tone === 'off' || p.tone === 'missing' ? <Text dimColor>{MARK[p.tone]}</Text> : <Text color={TONE[p.tone]}>{MARK[p.tone]}</Text>}
+                {act.now && act.plugin === p.id ? <Text color="warning">{spin}</Text> : p.tone === 'ok' ? <Text color="success">{MARK.ok}</Text> : p.tone === 'off' || p.tone === 'missing' ? <Text dimColor>{MARK[p.tone]}</Text> : <Text color={TONE[p.tone]}>{MARK[p.tone]}</Text>}
                 {` ${p.name.padEnd(nameWidth)}  `}
                 {p.tone === 'ok' ? <Text>{p.text}</Text> : p.tone === 'off' || p.tone === 'missing' ? <Text dimColor>{p.text}</Text> : <Text color={TONE[p.tone]}>{p.text}</Text>}
               </Text>
@@ -1865,6 +1988,7 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column">
         <Text bold>{u('paneTitle')}</Text>
         <Text dimColor>{u(!keyed ? 'paneHelpTouch' : 'paneHelp')}</Text>
+        {status}
         {list.length === 0 && <Text dimColor>{u('noMarkets')}</Text>}
         {list.map((m, i) => (
           <Box key={`row-${m.name}`} flexDirection="column" marginTop={1}>
@@ -1872,6 +1996,7 @@ export const register: Register = (on, options) => {
               <Text bold>{m.name.padEnd(nameWidth)}</Text>
               {'  '}
               {...state(m)}
+              {act.now && act.market === m.name ? <Text color="warning">{` ${spin}`}</Text> : ''}
             </Button>
             <Text dimColor wrap="truncate-end">
               {keyed && i < 9 ? '   ' : ''}
