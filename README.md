@@ -42,6 +42,25 @@ your prompt, or a single line on a tool result while it works:
 Nothing pending, no hint. The same finding is not repeated before the interval is over; a
 change made elsewhere (another session updated a plugin) is noticed at your next prompt.
 
+## Accounts and their libraries
+
+Installed plugins belong to the machine, not to the account: switching to another account
+(the account switcher, `/login`) leaves every installed plugin installed and enabled. What
+does change is the **organization's library on claude.ai**: Claude Code keeps it per account
+in `~/.claude/plugins/synced/<organization>_<account>/` and lists the active login's plugins
+as `<name>@synced`.
+
+- `status` and `/plugin-manager status` end with one line per library synced on this machine:
+  the active login's and the other accounts' (as they were when last active here) – how many
+  plugins, whether they are all installed here as well, which are only in the library, which
+  are newer there than installed.
+- The pane's list shows the same under **Accounts**.
+- **After a switch** Claude is told at once – at the result of `mcp__account-switcher__switch`,
+  or at the next prompt when the login changed elsewhere (the `/account` pane, another
+  session, between sessions): what stays, what the new account's library brings, and what came
+  only from the previous account's library and is missing now, with how to install it from a
+  marketplace here (or which marketplace to add).
+
 ## Approving marketplaces
 
 Every marketplace is approved unless the option `defaultBlocked` names it – by default

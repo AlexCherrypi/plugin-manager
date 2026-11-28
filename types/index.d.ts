@@ -61,6 +61,9 @@ export type PaneActivity = {
   lastFailed: boolean
 }
 
+// One account whose organization's library on claude.ai is synced on this machine, as a line.
+export type PaneLibrary = { active: boolean; text: string }
+
 declare module 'claude-code' {
   interface PluginState {
     'plugin-manager': {
@@ -68,6 +71,7 @@ declare module 'claude-code' {
       // The marketplace whose page the pane shows; '' the list.
       view: Shaped<string>
       activity: Shaped<PaneActivity>
+      libraries: Shaped<PaneLibrary[]>
       reload: KeptReload | null
       loaded: KeptLoaded | null
     }

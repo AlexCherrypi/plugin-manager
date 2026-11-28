@@ -912,3 +912,95 @@ describe('the briefing', () => {
     expect(mine?.text).toContain('when your turn ends (never mid-turn)')
   })
 })
+
+describe('accounts and their libraries', () => {
+  const ORG_A = 'aaaaaaaa-0000-0000-0000-000000000001'
+  const ACC_A = 'aaaaaaaa-0000-0000-0000-00000000000a'
+  const ORG_B = 'bbbbbbbb-0000-0000-0000-000000000002'
+  const ACC_B = 'bbbbbbbb-0000-0000-0000-00000000000b'
+  const CONFIG = '/home/u/.claude.json'
+  const login = (org: string, account: string, organizationName: string) => ({ oauthAccount: { organizationUuid: org, accountUuid: account, organizationName } })
+
+  // Account A's organization has three plugins in its library: ctm (newer than installed here),
+  // new-tool (offered by the wemotion marketplace, not installed) and only-lib (from a
+  // marketplace this machine does not know). Account B's library is empty.
+  function libraries(seen: ReturnType<typeof world>['seen']) {
+    const a = `${PLUGINS}/synced/${ORG_A}_${ACC_A}`
+    seen.put(`${a}/manifest.json`, {
+      lastUpdated: NOW - 2 * HOUR,
+      plugins: [
+        { pluginId: 'p1', name: 'ctm', version: '0003', marketplaceName: 'wemotion-gmbh/claude-plugins', installationPreference: 'auto_install' },
+        { pluginId: 'p2', name: 'new-tool', version: '0001', marketplaceName: 'wemotion-gmbh/claude-plugins', installationPreference: 'auto_install' },
+        { pluginId: 'p3', name: 'only-lib', version: '0001', marketplaceName: 'someone/else', installationPreference: 'auto_install' },
+      ],
+    })
+    seen.put(`${a}/ctm.meta.json`, { server_plugin_id: 'p1' })
+    seen.put(`${a}/ctm/.claude-plugin/plugin.json`, { name: 'ctm', version: '0.17.0' })
+    seen.put(`${a}/new-tool~g2.meta.json`, { server_plugin_id: 'p2' })
+    seen.put(`${a}/new-tool~g2/.claude-plugin/plugin.json`, { name: 'new-tool', version: '0.1.0' })
+    seen.put(`${a}/only-lib.meta.json`, { server_plugin_id: 'p3' })
+    seen.put(`${a}/only-lib/.claude-plugin/plugin.json`, { name: 'only-lib', version: '2.0.0' })
+    seen.put(`${PLUGINS}/synced/${ORG_B}_${ACC_B}/manifest.json`, { lastUpdated: NOW - DAY, plugins: [] })
+  }
+
+  test('status names every synced library; a switch by the account switcher is told at its result, with what is missing and how to get it', async ($, on) => {
+    const { seen } = world(on)
+    libraries(seen)
+    seen.put(CONFIG, login(ORG_A, ACC_A, 'wemotion'))
+    on('tool.call', { tool: 'mcp__account-switcher__switch' }, () => {
+      seen.put(CONFIG, login(ORG_B, ACC_B, 'Private'))
+      return { result: 'Switched from a to b.' } as never
+    })
+    const status = String((await call($, 'status')).result)
+    expect(status).toContain("Accounts and their organization's library on claude.ai (installed plugins belong to this machine, not to the account)")
+    expect(status).toContain('• wemotion (active login · synced 2 h 0 min ago): 3 plugins · only in the library: new-tool, only-lib · newer in the library than installed: ctm 0.17.0 > 0.16.0')
+    expect(status).toContain('\n\nAccounts and their')
+    expect(status).toContain('• account of organization bbbbbbbb (other account · synced 24 h 0 min ago): no plugins in its library')
+    expect(status).not.toContain('The login changed')
+
+    const r = (await $.tool.call({ tool: 'mcp__account-switcher__switch', account: 'b' } as never)) as { result?: unknown; context?: readonly string[] }
+    expect(String(r.result)).toBe('Switched from a to b.')
+    const told = (r.context ?? []).join('\n')
+    expect(told).toContain('[Plugin manager] The login changed: now Private (before: wemotion). The 4 enabled plugins installed here stay – plugins belong to this machine, not to the account.')
+    expect(told).toContain("- Its organization's library on claude.ai has no plugins.")
+    expect(told).toContain(
+      "- No longer available – it came only from the previous account's library: new-tool (mcp__plugin-manager__install new-tool@wemotion), " +
+        'only-lib (its marketplace someone/else is not added here: mcp__plugin-manager__add_marketplace, then mcp__plugin-manager__install).',
+    )
+    // Said once: the next look finds nothing new.
+    expect(String((await call($, 'status')).result)).not.toContain('The login changed')
+    // The other account keeps the name it had while it was active here.
+    expect(String((await call($, 'status')).result)).toContain('• wemotion (other account · synced 2 h 0 min ago): 3 plugins')
+  })
+
+  test('a switch made elsewhere is told at the next prompt, once – also to a session that started before it', async ($, on) => {
+    const { seen, clock } = world(on, { allCurrent: true, store: { login: `${ORG_B}_${ACC_B}`, logins: { [`${ORG_B}_${ACC_B}`]: { label: 'Private', at: NOW - DAY } } } })
+    libraries(seen)
+    seen.put(CONFIG, login(ORG_A, ACC_A, 'wemotion'))
+    // Since the last session the login changed from B to A.
+    const first = (await prompt($)).join('\n')
+    expect(first).toContain('[Plugin manager] The login changed: now wemotion (before: Private).')
+    expect(first).toContain("- Its organization's library on claude.ai: ctm 0.17.0, new-tool 0.1.0, only-lib 2.0.0; only there, not installed here: new-tool, only-lib (Claude Code loads those from the library).")
+    expect(first).toContain("- Nothing the previous account's library brought is missing now.")
+    await clock.advance(MINUTE)
+    expect((await prompt($)).join('\n')).not.toContain('The login changed')
+    // The /account pane switches back.
+    seen.put(CONFIG, login(ORG_B, ACC_B, 'Private'))
+    await clock.advance(MINUTE)
+    expect((await prompt($)).join('\n')).toContain('[Plugin manager] The login changed: now Private (before: wemotion).')
+  })
+
+  test('the pane lists the accounts, the active login first', async ($, on) => {
+    const { seen } = world(on, { pane: true, env: { LANG: 'de_DE.UTF-8' } })
+    libraries(seen)
+    seen.put(CONFIG, login(ORG_B, ACC_B, 'Privat'))
+    await $.session.start({ cwd: '/' } as never)
+    await command($, '')
+    const ui = await $.ui.mount({ plugin: 'plugin-manager', component: 'Pane', requestId: 'plugin-manager', surface: 'terminal', props: { title: 'Plugins', isFocused: true, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} } } as never)
+    expect(await ui.find({ type: 'Text', text: /^Konten – die Bibliothek ihrer Organisation auf claude\.ai$/ } as never)).toBeTruthy()
+    const lines = ((await ui.findAll({ type: 'Text', text: /^[▶○] / } as never)) as { text?: string }[]).map(x => x.text)
+    expect(lines[0]).toBe('▶ Privat (aktiver Login · synchronisiert vor 24 Std. 0 Min.): keine Plugins in seiner Bibliothek')
+    expect(lines[1]).toMatch(/^○ Konto der Organisation aaaaaaaa \(anderes Konto · synchronisiert vor 2 Std\. 0 Min\.\): 3 Plugins · nur in der Bibliothek: new-tool, only-lib/)
+    await ui.unmount()
+  })
+})
