@@ -122,6 +122,7 @@ const en = {
   paneFetch: 'Fetch marketplaces',
   paneUpdateAll: 'Update all',
   paneReload: 'Reload plugins',
+  paneReloadSkills: 'Reload skills',
   paneReloadBusy: 'Plugin manager: Claude is working – reload when the turn has ended (or let Claude do it).',
   paneWorking: 'Plugin manager: working …',
   paneDone: 'Plugin manager: done',
@@ -150,8 +151,9 @@ const en = {
   toastInstalled: (id: string) => `Plugin manager: the model installed ${id}`,
   toastUpdated: (list: string) => `Plugin manager: the model updated ${list}`,
   toastSwitched: (name: string, market: string) => `Plugin manager: the model switched ${name} to ${market}`,
-  toastReloadDropped: 'Plugin manager: scheduled plugin reload dropped (turn interrupted)',
+  toastReloadDropped: 'Plugin manager: scheduled reload dropped (turn interrupted)',
   toastReloadFailed: (why: string) => `Plugin manager: plugin reload failed – ${why}`,
+  toastSkillsFailed: (why: string) => `Plugin manager: skill reload failed – ${why}`,
 }
 
 type Messages = typeof en
@@ -266,6 +268,7 @@ const de: Partial<Messages> = {
   paneFetch: 'Marketplaces abrufen',
   paneUpdateAll: 'Alle aktualisieren',
   paneReload: 'Plugins neu laden',
+  paneReloadSkills: 'Skills neu laden',
   paneReloadBusy: 'Plugin-Manager: Claude arbeitet gerade – Reload, wenn der Turn zu Ende ist (oder Claude macht es).',
   paneWorking: 'Plugin-Manager: arbeitet …',
   paneDone: 'Plugin-Manager: fertig',
@@ -292,8 +295,9 @@ const de: Partial<Messages> = {
   toastInstalled: id => `Plugin-Manager: Das Modell hat ${id} installiert`,
   toastUpdated: list => `Plugin-Manager: Das Modell hat ${list} aktualisiert`,
   toastSwitched: (name, market) => `Plugin-Manager: Das Modell hat ${name} auf ${market} umgestellt`,
-  toastReloadDropped: 'Plugin-Manager: geplanter Plugin-Reload verworfen (Turn unterbrochen)',
+  toastReloadDropped: 'Plugin-Manager: geplanter Reload verworfen (Turn unterbrochen)',
   toastReloadFailed: why => `Plugin-Manager: Plugin-Reload fehlgeschlagen – ${why}`,
+  toastSkillsFailed: why => `Plugin-Manager: Skill-Reload fehlgeschlagen – ${why}`,
 }
 
 const TABLES: Record<Lang, Partial<Messages>> = { en, de }

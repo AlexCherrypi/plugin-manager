@@ -1,6 +1,6 @@
 {
   "name": "plugin-manager",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Lets Claude check on its own whether your marketplaces and plugins are up to date – which version is installed, which the marketplace has, which this session has loaded – update them, install new ones, add a marketplace, switch a plugin to another marketplace and reload the plugins at the end of its turn. Only in marketplaces you approve (Anthropic's is not, by default), following the note you leave per marketplace. /plugin-manager opens a pane with it all.",
   "author": {
     "name": "AlexCherrypi"

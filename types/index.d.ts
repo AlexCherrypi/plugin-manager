@@ -7,6 +7,8 @@ export type KeptReload = {
   resumePrompt: string
   at: number
   stage: 'scheduled' | 'running'
+  // What to reload; absent (kept by 0.2.0): the plugins.
+  what?: 'plugins' | 'skills' | 'both'
 }
 
 // What was installed when this process last loaded its plugins: plugin id -> the folder

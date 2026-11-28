@@ -118,6 +118,8 @@ function world(on: On, opts: WorldOpts = {}) {
     reloadSays: 'Reloaded: 4 plugins · 0 errors',
     // The engine does not reload: it says this instead, or ('reject') refuses the command.
     reloadFails: null as string | null,
+    // The engine refuses /reload-skills.
+    skillsFail: false,
   }
   // The engine's markers: this process loaded these version folders. ctm was updated by
   // another session since: 0.14.0 is loaded, 0.16.0 installed.
@@ -197,6 +199,10 @@ function world(on: On, opts: WorldOpts = {}) {
   // /reload-plugins: the engine loads what is installed and enabled, and marks it.
   on('command.run', (_$, e) => {
     seen.slash.push(e.args ? `${e.command} ${e.args}` : e.command)
+    if (e.command === 'reload-skills') {
+      if (seen.skillsFail) throw new Error('not available')
+      return { text: 'Reloaded skills: 3 added, 1 changed' }
+    }
     if (e.command !== 'reload-plugins') return { text: '' }
     if (seen.reloadFails === 'reject') throw new Error('not available')
     if (seen.reloadFails) return { text: seen.reloadFails }
@@ -622,6 +628,41 @@ describe('reload', () => {
     expect(seen.toasts[0]).toContain('plugin reload failed')
   })
 
+  test('what=skills runs /reload-skills alone and passes on what the engine answered', async ($, on) => {
+    const { seen, clock } = world(on)
+    const r = await call($, 'reload', { what: 'skills' })
+    expect(String(r.result)).toContain('Scheduled: /reload-skills runs once this turn has ended')
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.slash).toEqual(['reload-skills'])
+    expect(seen.prompts[0]).toContain('[Plugin manager] /reload-skills ran as you scheduled. The engine answered: "Reloaded skills: 3 added, 1 changed"')
+    // Nothing about plugins: they were not reloaded.
+    expect(seen.prompts[0]).not.toContain('Still not loaded as installed')
+    expect(seen.prompts[0]).not.toContain('Every enabled plugin')
+    expect(seen.prompts[0]).toContain('now with the reloaded skills.')
+  })
+
+  test('what=both runs the skills first, then the plugins; a skill reload that fails is told', async ($, on) => {
+    const { seen, clock } = world(on)
+    const r = await call($, 'reload', { what: 'both', resumePrompt: 'Go on.' })
+    expect(String(r.result)).toContain('Scheduled: /reload-skills and /reload-plugins run once this turn has ended')
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.slash).toEqual(['reload-skills', 'reload-plugins'])
+    expect(seen.prompts[0]).toContain('/reload-skills ran as you scheduled.')
+    expect(seen.prompts[0]).toContain('/reload-plugins ran as you scheduled.')
+    expect(seen.prompts[0]).toContain('Now loaded: ctm@wemotion 0.16.0 (was 0.14.0).')
+
+    seen.skillsFail = true
+    await call($, 'reload', { what: 'skills' })
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.prompts[1]).toContain('[Plugin manager] The skill reload you scheduled failed (/reload-skills: ')
+    expect(seen.toasts.join(' | ')).toContain('skill reload failed')
+    // An unknown value is refused, nothing is scheduled.
+    expect((await call($, 'reload', { what: 'everything' })).deny).toContain('"plugins", "skills" or "both"')
+  })
+
   test('an interrupted turn drops it; a subagent cannot schedule one', async ($, on) => {
     const { seen, clock } = world(on)
     expect((await call($, 'reload', { agentId: 'a1' })).deny).toContain('only the main agent')
@@ -630,7 +671,7 @@ describe('reload', () => {
     await clock.advance(5_000)
     expect(seen.slash).toEqual([])
     expect(seen.prompts).toEqual([])
-    expect(seen.toasts).toEqual(['Plugin manager: scheduled plugin reload dropped (turn interrupted)'])
+    expect(seen.toasts).toEqual(['Plugin manager: scheduled reload dropped (turn interrupted)'])
   })
 
   test('a subagent\'s turn end does not start it', async ($, on) => {
@@ -793,6 +834,12 @@ describe('the pane: the marketplaces, then one of them', () => {
 
     await ui.press({ key: 'back' } as never)
     expect((await button('market:wemotion'))?.text).toMatch(/4\/4 installed/)
+
+    // The list reloads the skills in one press and says what the engine answered.
+    expect((await button('reload-skills'))?.text).toMatch(/Reload skills/)
+    await ui.press({ key: 'reload-skills' } as never)
+    expect(seen.slash).toContain('reload-skills')
+    expect(seen.toasts.join(' | ')).toContain('Reloaded skills: 3 added, 1 changed')
     await ui.unmount()
   })
 
