@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
-import type { KeptLoaded, KeptReload, PaneActivity, PaneMarket, PanePlugin } from '../types'
+import type { KeptLoaded, KeptReload, PaneActivity, PaneLibrary, PaneMarket, PanePlugin } from '../types'
 import { langOf, msg } from './i18n'
 import type { Lang } from './i18n'
 
@@ -103,6 +103,7 @@ const T_SWITCH = 'mcp__plugin-manager__switch_source'
 const T_RELOAD = 'mcp__plugin-manager__reload'
 const T_NOTE = 'mcp__plugin-manager__note'
 const T_ADD = 'mcp__plugin-manager__add_marketplace'
+const T_SWITCHER_SWITCH = 'mcp__account-switcher__switch'
 const COMMAND = 'plugin-manager'
 const RELOAD_COMMAND = 'reload-plugins'
 const SKILLS_COMMAND = 'reload-skills' // picks up skills added or changed on disk
@@ -835,6 +836,215 @@ async function otherSources($: EngineInterface, r: Report): Promise<string[]> {
   return out
 }
 
+// ---------------------------------------------------------------- Accounts and their libraries
+
+// Installed plugins belong to this machine, not to the account: a switch to another account
+// leaves them all. What changes with the account is its organization's library on claude.ai,
+// kept in <plugins>/synced/<organizationUuid>_<accountUuid>/ (manifest.json, and a copy of each
+// plugin); `claude plugin list` names those of the active login `<name>@synced`.
+type Login = { bucket: string; label: string }
+type LibPlugin = { name: string; version: string | null; repo: string | null }
+type Library = { bucket: string; org: string; label: string | null; active: boolean; plugins: LibPlugin[]; syncedAt: number | null }
+type SeenLogins = Record<string, { label: string; at: number }>
+
+const STORE_LOGINS = 'logins' // bucket -> the label it had when it was the active login
+const STORE_LOGIN = 'login' // the bucket of the login last seen
+const BUCKET = /^[0-9a-f-]{8,40}_[0-9a-f-]{8,40}$/i
+const LOGIN_LOOK_GAP_MS = MINUTE // between two looks at the login while the model works
+let configPath: string | null | undefined // the engine's global config; undefined: not looked for yet
+let configMtime: number | null = null
+let loginRead: Login | null = null
+let knownLogin: string | null | undefined // the bucket this copy last went by; undefined: not looked yet
+let lastLoginLookAt = Number.NEGATIVE_INFINITY
+
+// The engine's global config (~/.claude.json), found as the engine finds it.
+async function configFile($: EngineInterface): Promise<string | null> {
+  if (configPath !== undefined) return configPath
+  const home = await safe(() => $.env.get('HOME'))
+  const profile = await safe(() => $.env.get('USERPROFILE'))
+  const isWindows = (await safe(() => $.env.get('OS'))) === 'Windows_NT'
+  const homeDir = (isWindows ? profile || home : home || profile)?.replace(/[\\/]+$/, '')
+  const configDir = (await safe(() => $.env.get('CLAUDE_CONFIG_DIR')))?.replace(/[\\/]+$/, '')
+  const suffix = (await safe(() => $.env.get('CLAUDE_CODE_CUSTOM_OAUTH_URL'))) ? '-custom-oauth' : ''
+  const dir = configDir || homeDir
+  const current = dir ? `${dir}/.claude${suffix}.json` : null
+  const legacyDir = configDir || (homeDir ? `${homeDir}/.claude` : null)
+  const legacy = legacyDir ? `${legacyDir}/.config.json` : null
+  const st = legacy ? await safe(() => $.fs.stat(legacy)) : undefined
+  const isLegacy = st?.kind === 'file' && (st.size > 0 || !current || !(await safe(() => $.fs.stat(current))))
+  configPath = isLegacy ? legacy : current
+  return configPath
+}
+
+// The signed-in claude.ai account; null without one. Read again only when the file changed.
+async function readLogin($: EngineInterface): Promise<Login | null> {
+  const path = await configFile($)
+  if (!path) return null
+  const mtime = (await safe(() => $.fs.stat(path)))?.mtimeMs ?? null
+  if (mtime !== null && mtime === configMtime) return loginRead
+  const doc = await readJson($, path)
+  const o = isObject(doc) && isObject(doc.oauthAccount) ? doc.oauthAccount : null
+  const org = str(o?.organizationUuid)
+  const account = str(o?.accountUuid)
+  loginRead = org && account ? { bucket: `${org}_${account}`, label: str(o?.organizationName) ?? str(o?.displayName) ?? account.slice(0, 8) } : null
+  configMtime = mtime
+  return loginRead
+}
+
+async function seenLogins($: EngineInterface): Promise<SeenLogins> {
+  const stored = await safe(() => $.store.get(STORE_LOGINS))
+  return isObject(stored) ? (stored as SeenLogins) : {}
+}
+
+// Every library synced on this machine: the active login's and those of other accounts, as
+// they were when that account was last active here.
+async function readLibraries($: EngineInterface, login: Login | null): Promise<Library[]> {
+  const dir = await pluginsDir($)
+  if (!dir) return []
+  const labels = await seenLogins($)
+  const out: Library[] = []
+  for (const entry of (await safe(() => $.fs.list(`${dir}/synced`))) ?? []) {
+    if (entry.kind !== 'dir' || !BUCKET.test(entry.name)) continue
+    const base = `${dir}/synced/${entry.name}`
+    const manifest = await readJson($, `${base}/manifest.json`)
+    const files = (await safe(() => $.fs.list(base))) ?? []
+    const plugins: LibPlugin[] = []
+    for (const p of isObject(manifest) && Array.isArray(manifest.plugins) ? manifest.plugins : []) {
+      if (!isObject(p)) continue
+      const name = str(p.name)
+      if (!name || !NAME.test(name)) continue
+      // The copy is the folder whose .meta.json names this plugin's id: <name> or <name>~g2.
+      let version: string | null = null
+      for (const f of files) {
+        if (f.kind !== 'file' || (f.name !== `${name}.meta.json` && !(f.name.startsWith(`${name}~`) && f.name.endsWith('.meta.json')))) continue
+        const meta = await readJson($, `${base}/${f.name}`)
+        if (!isObject(meta) || (str(p.pluginId) && str(meta.server_plugin_id) !== str(p.pluginId))) continue
+        const pj = await readJson($, `${base}/${f.name.slice(0, -'.meta.json'.length)}/.claude-plugin/plugin.json`)
+        version = isObject(pj) ? str(pj.version) : null
+        break
+      }
+      plugins.push({ name, version, repo: str(p.marketplaceName) })
+    }
+    const active = login?.bucket === entry.name
+    const lastUpdated = isObject(manifest) && typeof manifest.lastUpdated === 'number' ? manifest.lastUpdated : null
+    out.push({
+      bucket: entry.name,
+      org: entry.name.split('_')[0]!.slice(0, 8),
+      label: active ? login!.label : (labels[entry.name]?.label ?? null),
+      active,
+      plugins,
+      syncedAt: lastUpdated ?? (entry.mtimeMs || null),
+    })
+  }
+  return out.sort((a, b) => Number(b.active) - Number(a.active) || (a.label ?? '~').localeCompare(b.label ?? '~'))
+}
+
+// How a library plugin stands here: installed from a marketplace (which version, newer or
+// not), or only in the library – and then where it could be installed from.
+type LibState = { p: LibPlugin; here: Row | null; newer: boolean; from: string | null; addRepo: string | null }
+
+function libStates(lib: Library, r: Report): LibState[] {
+  return lib.plugins.map(p => {
+    const here = r.rows.find(x => x.name === p.name && x.enabled) ?? r.rows.find(x => x.name === p.name) ?? null
+    const cmp = here?.version && p.version ? cmpVersion(p.version, here.version) : null
+    const market = p.repo ? r.markets.find(m => m.repo?.toLowerCase() === p.repo!.toLowerCase()) ?? null : null
+    const offered = r.markets.find(m => m.allowed && m.catalog?.has(p.name)) ?? null
+    const from = market?.catalog?.has(p.name) ? market.name : offered?.name ?? null
+    return { p, here, newer: cmp !== null && cmp > 0, from, addRepo: !here && !from && p.repo && !market ? p.repo : null }
+  })
+}
+
+// Its name as seen while it was the active login; else its organization, and where its
+// library's plugins come from.
+function libName(lib: Library, lang: Lang): string {
+  if (lib.label) return lib.label
+  const repos = [...new Set(lib.plugins.map(p => p.repo).filter((x): x is string => !!x))]
+  return msg(lang, 'libUnknownAccount')(lib.org, repos.length === 1 ? repos[0]! : null)
+}
+
+// One line per library, for the status and the pane.
+function libraryLine(lib: Library, r: Report, lang: Lang, at: number): string {
+  const t = <K extends Parameters<typeof msg>[1]>(key: K) => msg(lang, key)
+  const head = `${libName(lib, lang)} (${t(lib.active ? 'libActive' : 'libOther')}${lib.syncedAt ? ` · ${t('libSynced')(fmtSpan(Math.max(0, at - lib.syncedAt), lang))}` : ''})`
+  if (lib.plugins.length === 0) return `${head}: ${t('libNone')}`
+  const states = libStates(lib, r)
+  const only = states.filter(s => !s.here)
+  const newer = states.filter(s => s.here && s.newer)
+  const parts = [t('libCount')(lib.plugins.length)]
+  if (only.length === 0) parts.push(t('libAllHere'))
+  else parts.push(t('libOnlyThere')(names(only.map(s => s.p.name), 8)))
+  if (newer.length) parts.push(t('libNewer')(names(newer.map(s => `${s.p.name} ${s.p.version} > ${s.here!.version}`), 6)))
+  return `${head}: ${parts.join(' · ')}`
+}
+
+// The section of the status: one line per library synced here.
+async function librarySection($: EngineInterface, r: Report, lang: Lang): Promise<string[]> {
+  const libs = await readLibraries($, await readLogin($))
+  if (libs.length === 0) return []
+  const at = await now($)
+  return ['', msg(lang, 'libTitle'), ...libs.map(l => `• ${libraryLine(l, r, lang, at)}`)]
+}
+
+// For the model, right after a switch: what stays, what the new account's library brings,
+// what was only in the old one's and is missing now, and how to install it.
+function switchReport(before: string | null, login: Login, libs: Library[], r: Report): string {
+  const old = before ? libs.find(l => l.bucket === before) ?? null : null
+  const now = libs.find(l => l.active) ?? null
+  const enabled = r.rows.filter(x => x.enabled).length
+  const lines = [
+    `[Plugin manager] The login changed: now ${login.label}${old ? ` (before: ${libName(old, 'en')})` : ''}. The ${enabled} enabled plugins installed here stay – plugins belong to this machine, not to the account.`,
+  ]
+  if (!now) lines.push('- Its organization\'s library on claude.ai has not been synced on this machine yet; Claude Code fetches it itself.')
+  else if (now.plugins.length === 0) lines.push('- Its organization\'s library on claude.ai has no plugins.')
+  else {
+    const states = libStates(now, r)
+    const only = states.filter(s => !s.here).map(s => s.p.name)
+    lines.push(
+      `- Its organization's library on claude.ai: ${names(now.plugins.map(p => `${p.name}${p.version ? ` ${p.version}` : ''}`), 15)}` +
+        (only.length ? `; only there, not installed here: ${names(only, 10)} (Claude Code loads those from the library)` : '; all of them are installed here as well') +
+        '.',
+    )
+  }
+  const gone = old
+    ? libStates(old, r).filter(s => !s.here && !now?.plugins.some(p => p.name === s.p.name))
+    : []
+  if (gone.length) {
+    const how = gone.map(s =>
+      s.from
+        ? `${s.p.name} (${T_INSTALL} ${s.p.name}@${s.from})`
+        : s.addRepo
+          ? `${s.p.name} (its marketplace ${s.addRepo} is not added here: ${T_ADD}, then ${T_INSTALL})`
+          : `${s.p.name} (no marketplace here offers it)`,
+    )
+    lines.push(`- No longer available – it came only from the previous account's library: ${how.join(', ')}. Install what the user wants to keep, then ${T_RELOAD}.`)
+  } else if (old) lines.push('- Nothing the previous account\'s library brought is missing now.')
+  return lines.join('\n')
+}
+
+// Whether the login changed since this copy of the module last looked; the report if so.
+// The first look of a copy goes by what the store kept, so a switch between sessions is told
+// too, and a copy after a reload does not tell one twice.
+async function loginChange($: EngineInterface, force = false): Promise<string | null> {
+  const at = await now($)
+  if (!force && at - lastLoginLookAt < LOGIN_LOOK_GAP_MS) return null
+  lastLoginLookAt = at
+  const login = await readLogin($)
+  if (!login) return null
+  if (knownLogin === undefined) {
+    const kept = await safe(() => $.store.get(STORE_LOGIN))
+    knownLogin = typeof kept === 'string' ? kept : login.bucket
+    if (typeof kept !== 'string') await safe(() => $.store.set(STORE_LOGIN, login.bucket))
+  }
+  const labels = await seenLogins($)
+  if (labels[login.bucket]?.label !== login.label) await safe(() => $.store.set(STORE_LOGINS, { ...labels, [login.bucket]: { label: login.label, at } }))
+  if (knownLogin === login.bucket) return null
+  const before = knownLogin
+  knownLogin = login.bucket
+  await safe(() => $.store.set(STORE_LOGIN, login.bucket))
+  const r = await gather($)
+  return switchReport(before, login, await readLibraries($, login), r)
+}
+
 // Fetches marketplaces from their sources; one at most every REFRESH_GAP_MS.
 async function refreshMarkets($: EngineInterface, names: readonly string[], lang: Lang): Promise<string[]> {
   const lines: string[] = []
@@ -1032,9 +1242,12 @@ const PANE = 'plugin-manager'
 const paneRows = atom({ plugin: 'plugin-manager', key: 'pane' } as const, [] as PaneMarket[], { shape: 'pane-2' })
 // The marketplace whose page the pane shows; '' the list. `shown` is the same for the hooks that do not draw.
 const paneView = atom({ plugin: 'plugin-manager', key: 'view' } as const, '', { shape: 'view-1' })
+// One line per account whose library is synced here; the active login first.
+const paneLibraries = atom({ plugin: 'plugin-manager', key: 'libraries' } as const, [] as PaneLibrary[], { shape: 'libraries-1' })
 let shown = ''
 // What the pane last drew, for the rows it asks for.
 let paneMarkets = 0
+let paneLibCount = 0 // accounts whose library the list shows
 let panePlugins = new Map<string, number>()
 const PANE_COLUMNS = 84
 const PANE_MAX_ROWS = 40
@@ -1077,8 +1290,13 @@ function paneData(r: Report, lang: Lang): PaneMarket[] {
 }
 
 async function refreshPane($: EngineInterface): Promise<void> {
-  const list = paneData(await gather($), userLang)
+  const r = await gather($)
+  const list = paneData(r, userLang)
   await update($, paneRows, () => list)
+  const at = await now($)
+  const libs = (await safe(async () => readLibraries($, await readLogin($)))) ?? []
+  await update($, paneLibraries, () => libs.map(l => ({ active: l.active, text: libraryLine(l, r, userLang, at) })))
+  paneLibCount = libs.length
   paneMarkets = list.length
   panePlugins = new Map(list.map(m => [m.name, m.plugins.length]))
   // A marketplace that is gone has no page.
@@ -1092,7 +1310,7 @@ async function showView($: EngineInterface, name: string): Promise<void> {
 
 // Asks for the rows the page needs; each open sets the pane's size anew.
 async function placePane($: EngineInterface): Promise<boolean> {
-  const wanted = shown ? 16 + (panePlugins.get(shown) ?? 0) : 14 + 3 * Math.max(1, paneMarkets)
+  const wanted = shown ? 16 + (panePlugins.get(shown) ?? 0) : 14 + 3 * Math.max(1, paneMarkets) + (paneLibCount ? 2 + 2 * paneLibCount : 0)
   const r = await safe(() => $.ui.open({ id: PANE, title: msg(userLang, 'paneTitle'), focus: true, closeOnEscape: true, rows: Math.min(PANE_MAX_ROWS, wanted), columns: PANE_COLUMNS }))
   return r?.isPlaced === true
 }
@@ -1181,6 +1399,9 @@ async function mtimes($: EngineInterface): Promise<string> {
 // every hintMs.
 async function dueHint($: EngineInterface, where: 'prompt' | 'tool'): Promise<string | null> {
   if (hintMs <= 0) return null
+  // A switch to another account comes first: what it means for the plugins.
+  const switched = await safe(() => loginChange($, where === 'prompt'))
+  if (switched) return switched
   const at = await now($)
   let look = at - lastCheckAt >= hintMs
   if (!look && (where === 'prompt' || at - lastStatAt >= STAT_GAP_MS)) {
@@ -1340,6 +1561,11 @@ export const register: Register = (on, options) => {
   found = null
   hintedKey = ''
   hintedAt = Number.NEGATIVE_INFINITY
+  configPath = undefined
+  configMtime = null
+  loginRead = null
+  knownLogin = undefined
+  lastLoginLookAt = Number.NEGATIVE_INFINITY
 
   on('session.start', async ($, e, next) => {
     await $.tool.register({
@@ -1529,10 +1755,12 @@ export const register: Register = (on, options) => {
       const closed = first.markets.filter(m => !m.allowed).map(m => m.name)
       if (closed.length) lines.push(`Not fetched (not approved): ${closed.join(', ')}`)
     }
+    const switched = await safe(() => loginChange($, true))
+    if (switched) lines.unshift(switched)
     const report = await gather($)
     noteHinted(report)
     lastMtimes = await mtimes($)
-    const text = render(report, 'en', true, await otherSources($, report))
+    const text = [render(report, 'en', true, await otherSources($, report)), ...(await librarySection($, report, 'en'))].join('\n')
     return { result: lines.length ? `${lines.join('\n')}\n\n${text}` : text }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'Plugin manager: could not read the plugins.' }))
 
@@ -1640,6 +1868,11 @@ export const register: Register = (on, options) => {
   on('tool.call', async ($, e, next) => {
     const r = await next(e)
     if (e.agentId || r.deny !== undefined || String(e.tool).startsWith(PREFIX)) return r
+    // Right after the account switcher switched: what it means for the plugins.
+    if (e.tool === T_SWITCHER_SWITCH) {
+      const report = await safe(() => loginChange($, true))
+      if (report) return { ...r, context: [...(r.context ?? []), report] }
+    }
     const hint = await safe(() => dueHint($, 'tool'))
     return hint ? { ...r, context: [...(r.context ?? []), hint] } : r
   }).catch(($, e, next) => next(e))
@@ -1673,7 +1906,7 @@ export const register: Register = (on, options) => {
         case 'list':
         case 'ls': {
           const r = await gather($)
-          return { text: render(r, lang, false, await otherSources($, r)) }
+          return { text: [render(r, lang, false, await otherSources($, r)), ...(await librarySection($, r, lang))].join('\n') }
         }
         case 'refresh':
         case 'fetch': {
@@ -1759,6 +1992,7 @@ export const register: Register = (on, options) => {
     const Input = e.surface === 'mobile' ? null : $.ui.resolve(e).Input
     const list = await read($, paneRows)
     const viewed = await read($, paneView)
+    const libraries = await read($, paneLibraries)
     const current = list.find(m => m.name === viewed) ?? null
     shown = current?.name ?? ''
     const u = <K extends Parameters<typeof msg>[1]>(key: K) => msg(userLang, key)
@@ -2031,6 +2265,14 @@ export const register: Register = (on, options) => {
         {Input && (
           <Box flexDirection="column" marginTop={1}>
             <Input key="add" label={u('paneAdd')} value="" submitLabel={u('paneAddSubmit')} onSubmit={add} />
+          </Box>
+        )}
+        {libraries.length > 0 && (
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold>{u('paneLibTitle')}</Text>
+            {libraries.map(l => (
+              <Text {...(l.active ? {} : { dimColor: true })} wrap="wrap">{`${l.active ? '▶' : '○'} ${l.text}`}</Text>
+            ))}
           </Box>
         )}
       </Box>
