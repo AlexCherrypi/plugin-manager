@@ -1,0 +1,229 @@
+// What the person reads, in English and German. English is the fallback for a language
+// or a text not here. What the model reads (tool descriptions, its tool results, its
+// briefing, the hints) stays English: it reads that most reliably. The overview and the
+// results of an update are one text for both, so the model's copy is the English table.
+
+export type Lang = 'en' | 'de'
+
+const en = {
+  // Spans
+  min: (n: number) => `${n} min`,
+  hmin: (h: number, m: number) => `${h} h ${m} min`,
+  dh: (d: number, h: number) => `${d} d ${h} h`,
+
+  // The overview
+  header: (markets: number, plugins: number) => `Plugin manager – ${markets} marketplace${markets === 1 ? '' : 's'}, ${plugins} plugin${plugins === 1 ? '' : 's'} installed`,
+  readLocal: 'Read from the local files; nothing was fetched.',
+  refreshHint: '/plugin-manager refresh fetches the approved marketplaces first.',
+  marketsTitle: 'Marketplaces',
+  noMarkets: 'No marketplace is configured (claude plugin marketplace add <source>).',
+  updatedAgo: (span: string) => `updated ${span} ago`,
+  updatedUnknown: 'last update unknown',
+  stale: (days: number) => `STALE (more than ${days} d)`,
+  approved: 'approved',
+  approvedByUser: 'approved (set with /plugin-manager allow)',
+  notApproved: 'NOT approved',
+  notApprovedByUser: 'NOT approved (set with /plugin-manager block)',
+  counts: (total: number, installed: number) => `${total} plugin${total === 1 ? '' : 's'}, ${installed} installed`,
+  catalogUnreadable: 'catalog not readable',
+  note: (byModel: boolean, text: string) => `Note (by ${byModel ? 'a model' : 'you'}): ${text}`,
+  notInstalled: (list: string) => `Not installed: ${list}`,
+  andMore: (n: number) => `… and ${n} more`,
+  attentionTitle: (n: number) => `Needs attention (${n})`,
+  allGood: 'Every installed plugin is on its marketplace\'s state and loaded.',
+  rowReload: (id: string, loaded: string, installed: string) => `${id} – this session has ${loaded} loaded, ${installed} is installed`,
+  rowNotLoaded: (id: string, installed: string) => `${id} – ${installed} is installed, but not loaded in this session`,
+  rowBehind: (id: string, have: string, want: string) => `${id} – installed ${have}, the marketplace has ${want}`,
+  rowGone: (id: string) => `${id} – no longer in its marketplace's catalog`,
+  rowTwoActive: (name: string, list: string) => `${name} – enabled from several sources at once: ${list}`,
+  dupTitle: (n: number) => `In several marketplaces (${n})`,
+  dupActive: (name: string, where: string) => `${name} – active: ${where}`,
+  dupNoneActive: (name: string, where: string) => `${name} – installed, not enabled: ${where}`,
+  dupAlso: (market: string, what: string, relation: string) => `also in ${market}: ${what} – ${relation}`,
+  relNewer: 'NEWER',
+  relOlder: 'older',
+  relSame: 'the same',
+  relDifferent: 'another commit; whether newer or older is not known locally',
+  relUnknown: 'version not known locally',
+  dupInstalledOff: 'installed, disabled',
+  dupNotApproved: 'marketplace not approved',
+  versionUnknown: 'version unknown',
+  currentTitle: (n: number) => `Up to date (${n})`,
+  unknownTitle: (n: number) => `Not comparable locally (${n})`,
+  disabledTitle: (n: number) => `Disabled (${n})`,
+  otherTitle: 'Other sources (as `claude plugin list` names them)',
+  doReload: '/reload-plugins',
+  doUpdate: (id: string) => `/plugin-manager update ${id}`,
+
+  // What an update, install or switch did
+  opRefreshed: (market: string) => `${market}: marketplace fetched`,
+  opRefreshFailed: (market: string, why: string) => `${market}: marketplace NOT fetched – ${why}`,
+  opSkippedBlocked: (what: string, market: string) => `${what}: skipped – ${market} is not approved`,
+  opCurrent: (id: string, version: string) => `${id}: already current (${version})`,
+  opUpdated: (id: string, from: string, to: string) => `${id}: ${from} → ${to}`,
+  opUnchanged: (id: string, version: string, said: string) => `${id}: unchanged (${version})${said ? ` – claude said: ${said}` : ''}`,
+  opFailed: (id: string, why: string) => `${id}: FAILED – ${why}`,
+  opNothing: 'Nothing to update.',
+  opNotLoaded: (list: string) => `Installed, not loaded in this session yet: ${list}.`,
+  opReloadUser: '/reload-plugins loads them.',
+
+  // /plugin-manager
+  usage:
+    'Usage: /plugin-manager [status] – marketplaces and plugins, what is behind, what is loaded\n' +
+    '· refresh – fetch the approved marketplaces, then the same\n' +
+    '· update [all|<marketplace>|<plugin>[@<marketplace>]] – update plugins (all = those from approved marketplaces)\n' +
+    '· allow <marketplace> · block <marketplace> – whether the model may install, update and switch from it\n' +
+    '· note <marketplace> [text] – your instructions for it, which the model follows (no text shows the note, - removes it)\n' +
+    '· where – what the plugin reads, and where',
+  nameMarket: (known: string | null) => `Name the marketplace${known ? ` (known: ${known})` : ' – none is configured'}.`,
+  noMarket: (name: string, known: string | null) => `No marketplace "${name}"${known ? ` (known: ${known})` : ' – none is configured'}.`,
+  noPlugin: (name: string) => `No installed plugin or marketplace "${name}".`,
+  badName: (name: string) => `"${name}" is not a name this plugin accepts (letters, digits, . _ - only).`,
+  nowAllowed: (name: string) => `The model may now install, update and switch plugins from ${name}.`,
+  nowBlocked: (name: string) => `The model may no longer install, update or switch plugins from ${name}. You still can: /plugin-manager update ${name}.`,
+  noteSet: (name: string, text: string) => `Note on ${name}: ${text}`,
+  noteRemoved: (name: string) => `Note on ${name} removed.`,
+  noteNone: (name: string) => `${name} has no note. /plugin-manager note ${name} <text> sets one.`,
+  failed: (why: string) => `Plugin manager: that did not work – ${why}`,
+
+  // /plugin-manager where
+  whereConfig: (dir: string | null) => `Claude Code's plugin folder: ${dir ?? 'not found (no HOME)'}`,
+  whereFiles: (known: boolean, installed: boolean) =>
+    `known_marketplaces.json: ${known ? 'read' : 'NOT readable'} · installed_plugins.json: ${installed ? 'read' : 'NOT readable'}`,
+  whereExe: (exe: string) => `Changes run through: ${exe} plugin …`,
+  wherePid: (pid: string | null) => `This session's process: ${pid ?? 'unknown'}`,
+  whereLoaded: (how: 'markers' | 'snapshot' | 'unknown'): string =>
+    how === 'markers'
+      ? 'Loaded versions: read from the engine\'s in-use markers in the plugin cache.'
+      : how === 'snapshot'
+        ? 'Loaded versions: no in-use marker of this session found; taken from what was installed when the plugins were last loaded.'
+        : 'Loaded versions: unknown in this session.',
+  whereHints: (minutes: number, days: number) =>
+    minutes > 0 ? `Hints to the model: at most every ${minutes} min · a marketplace is stale after ${days} d` : 'Hints to the model: off',
+  whereModel: (may: boolean) => `The model may update, install and switch on its own: ${may ? 'yes, in approved marketplaces' : 'no (option allowModelChanges)'}`,
+
+  // Toasts
+  toastNoteByModel: (name: string, note: string | null) =>
+    note ? `Plugin manager: the model set the note on ${name}: ${note}` : `Plugin manager: the model removed the note on ${name}`,
+  toastInstalled: (id: string) => `Plugin manager: the model installed ${id}`,
+  toastUpdated: (list: string) => `Plugin manager: the model updated ${list}`,
+  toastSwitched: (name: string, market: string) => `Plugin manager: the model switched ${name} to ${market}`,
+  toastReloadDropped: 'Plugin manager: scheduled plugin reload dropped (turn interrupted)',
+  toastReloadFailed: (why: string) => `Plugin manager: plugin reload failed – ${why}`,
+}
+
+type Messages = typeof en
+
+const de: Partial<Messages> = {
+  min: n => `${n} Min.`,
+  hmin: (h, m) => `${h} Std. ${m} Min.`,
+  dh: (d, h) => `${d} T. ${h} Std.`,
+
+  header: (markets, plugins) => `Plugin-Manager – ${markets} Marketplace${markets === 1 ? '' : 's'}, ${plugins} Plugin${plugins === 1 ? '' : 's'} installiert`,
+  readLocal: 'Aus den lokalen Dateien gelesen; es wurde nichts abgerufen.',
+  refreshHint: '/plugin-manager refresh ruft vorher die freigegebenen Marketplaces ab.',
+  marketsTitle: 'Marketplaces',
+  noMarkets: 'Kein Marketplace eingerichtet (claude plugin marketplace add <Quelle>).',
+  updatedAgo: span => `vor ${span} aktualisiert`,
+  updatedUnknown: 'letzte Aktualisierung unbekannt',
+  stale: days => `VERALTET (älter als ${days} T.)`,
+  approved: 'freigegeben',
+  approvedByUser: 'freigegeben (mit /plugin-manager allow gesetzt)',
+  notApproved: 'NICHT freigegeben',
+  notApprovedByUser: 'NICHT freigegeben (mit /plugin-manager block gesetzt)',
+  counts: (total, installed) => `${total} Plugin${total === 1 ? '' : 's'}, ${installed} installiert`,
+  catalogUnreadable: 'Katalog nicht lesbar',
+  note: (byModel, text) => `Notiz (von ${byModel ? 'einem Modell' : 'dir'}): ${text}`,
+  notInstalled: list => `Nicht installiert: ${list}`,
+  andMore: n => `… und ${n} weitere`,
+  attentionTitle: n => `Zu tun (${n})`,
+  allGood: 'Jedes installierte Plugin ist auf dem Stand seines Marketplace und geladen.',
+  rowReload: (id, loaded, installed) => `${id} – diese Sitzung hat ${loaded} geladen, installiert ist ${installed}`,
+  rowNotLoaded: (id, installed) => `${id} – ${installed} ist installiert, in dieser Sitzung aber nicht geladen`,
+  rowBehind: (id, have, want) => `${id} – installiert ${have}, der Marketplace hat ${want}`,
+  rowGone: id => `${id} – steht nicht mehr im Katalog seines Marketplace`,
+  rowTwoActive: (name, list) => `${name} – aus mehreren Quellen zugleich aktiviert: ${list}`,
+  dupTitle: n => `In mehreren Marketplaces (${n})`,
+  dupActive: (name, where) => `${name} – aktiv: ${where}`,
+  dupNoneActive: (name, where) => `${name} – installiert, nicht aktiviert: ${where}`,
+  dupAlso: (market, what, relation) => `auch in ${market}: ${what} – ${relation}`,
+  relNewer: 'NEUER',
+  relOlder: 'älter',
+  relSame: 'derselbe Stand',
+  relDifferent: 'anderer Commit; ob neuer oder älter, ist lokal nicht bekannt',
+  relUnknown: 'Version lokal nicht bekannt',
+  dupInstalledOff: 'installiert, deaktiviert',
+  dupNotApproved: 'Marketplace nicht freigegeben',
+  versionUnknown: 'Version unbekannt',
+  currentTitle: n => `Aktuell (${n})`,
+  unknownTitle: n => `Lokal nicht vergleichbar (${n})`,
+  disabledTitle: n => `Deaktiviert (${n})`,
+  otherTitle: 'Weitere Quellen (wie `claude plugin list` sie nennt)',
+
+  opRefreshed: market => `${market}: Marketplace abgerufen`,
+  opRefreshFailed: (market, why) => `${market}: Marketplace NICHT abgerufen – ${why}`,
+  opSkippedBlocked: (what, market) => `${what}: übersprungen – ${market} ist nicht freigegeben`,
+  opCurrent: (id, version) => `${id}: schon aktuell (${version})`,
+  opUnchanged: (id, version, said) => `${id}: unverändert (${version})${said ? ` – claude meldet: ${said}` : ''}`,
+  opFailed: (id, why) => `${id}: FEHLGESCHLAGEN – ${why}`,
+  opNothing: 'Nichts zu aktualisieren.',
+  opNotLoaded: list => `Installiert, in dieser Sitzung noch nicht geladen: ${list}.`,
+  opReloadUser: '/reload-plugins lädt sie.',
+
+  usage:
+    'Aufruf: /plugin-manager [status] – Marketplaces und Plugins, was zurückliegt, was geladen ist\n' +
+    '· refresh – die freigegebenen Marketplaces abrufen, dann dasselbe\n' +
+    '· update [all|<Marketplace>|<Plugin>[@<Marketplace>]] – Plugins aktualisieren (all = die aus freigegebenen Marketplaces)\n' +
+    '· allow <Marketplace> · block <Marketplace> – ob das Modell daraus installieren, aktualisieren und wechseln darf\n' +
+    '· note <Marketplace> [Text] – deine Anweisungen dazu, die das Modell befolgt (ohne Text: Notiz zeigen, - entfernt sie)\n' +
+    '· where – was das Plugin liest und wo',
+  nameMarket: known => `Nenne den Marketplace${known ? ` (bekannt: ${known})` : ' – es ist keiner eingerichtet'}.`,
+  noMarket: (name, known) => `Kein Marketplace „${name}“${known ? ` (bekannt: ${known})` : ' – es ist keiner eingerichtet'}.`,
+  noPlugin: name => `Kein installiertes Plugin und kein Marketplace „${name}“.`,
+  badName: name => `„${name}“ ist kein Name, den dieses Plugin annimmt (nur Buchstaben, Ziffern, . _ -).`,
+  nowAllowed: name => `Das Modell darf jetzt Plugins aus ${name} installieren, aktualisieren und dorthin wechseln.`,
+  nowBlocked: name => `Das Modell darf aus ${name} nichts mehr installieren, aktualisieren oder dorthin wechseln. Du schon: /plugin-manager update ${name}.`,
+  noteSet: (name, text) => `Notiz zu ${name}: ${text}`,
+  noteRemoved: name => `Notiz zu ${name} entfernt.`,
+  noteNone: name => `${name} hat keine Notiz. /plugin-manager note ${name} <Text> setzt eine.`,
+  failed: why => `Plugin-Manager: Das hat nicht geklappt – ${why}`,
+
+  whereConfig: dir => `Plugin-Ordner von Claude Code: ${dir ?? 'nicht gefunden (kein HOME)'}`,
+  whereFiles: (known, installed) =>
+    `known_marketplaces.json: ${known ? 'gelesen' : 'NICHT lesbar'} · installed_plugins.json: ${installed ? 'gelesen' : 'NICHT lesbar'}`,
+  whereExe: exe => `Änderungen laufen über: ${exe} plugin …`,
+  wherePid: pid => `Prozess dieser Sitzung: ${pid ?? 'unbekannt'}`,
+  whereLoaded: how =>
+    how === 'markers'
+      ? 'Geladene Versionen: aus den In-use-Markern der Engine im Plugin-Cache gelesen.'
+      : how === 'snapshot'
+        ? 'Geladene Versionen: kein In-use-Marker dieser Sitzung gefunden; genommen wird, was beim letzten Laden der Plugins installiert war.'
+        : 'Geladene Versionen: in dieser Sitzung unbekannt.',
+  whereHints: (minutes, days) =>
+    minutes > 0 ? `Hinweise ans Modell: höchstens alle ${minutes} Min. · ein Marketplace gilt nach ${days} T. als veraltet` : 'Hinweise ans Modell: aus',
+  whereModel: may => `Das Modell darf selbst aktualisieren, installieren und wechseln: ${may ? 'ja, in freigegebenen Marketplaces' : 'nein (Option allowModelChanges)'}`,
+
+  toastNoteByModel: (name, note) =>
+    note ? `Plugin-Manager: Das Modell hat die Notiz zu ${name} gesetzt: ${note}` : `Plugin-Manager: Das Modell hat die Notiz zu ${name} entfernt`,
+  toastInstalled: id => `Plugin-Manager: Das Modell hat ${id} installiert`,
+  toastUpdated: list => `Plugin-Manager: Das Modell hat ${list} aktualisiert`,
+  toastSwitched: (name, market) => `Plugin-Manager: Das Modell hat ${name} auf ${market} umgestellt`,
+  toastReloadDropped: 'Plugin-Manager: geplanter Plugin-Reload verworfen (Turn unterbrochen)',
+  toastReloadFailed: why => `Plugin-Manager: Plugin-Reload fehlgeschlagen – ${why}`,
+}
+
+const TABLES: Record<Lang, Partial<Messages>> = { en, de }
+
+// The text for `lang`, else the English one.
+export function msg<K extends keyof Messages>(lang: Lang, key: K): Messages[K] {
+  return (TABLES[lang][key] ?? en[key]) as Messages[K]
+}
+
+// "de_DE.UTF-8", "german", "Deutsch", "en" … → a language here, else null.
+export function langOf(value: string | undefined | null): Lang | null {
+  const v = (value ?? '').trim().toLowerCase()
+  if (!v) return null
+  if (/^(de|ger|deu|deutsch)/.test(v)) return 'de'
+  if (/^(en|eng)/.test(v)) return 'en'
+  return null
+}

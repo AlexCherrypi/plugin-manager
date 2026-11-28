@@ -1,0 +1,1470 @@
+import type { EngineInterface, Register } from 'claude-code'
+import type { KeptLoaded, KeptReload } from '../types'
+import { langOf, msg } from './i18n'
+import type { Lang } from './i18n'
+
+// Plugin manager: lets the model see whether the marketplaces and the installed plugins
+// are current, update and install them, switch a plugin to another marketplace and reload
+// the plugins at the end of its turn.
+//
+// Reading is done from Claude Code's own files (no network):
+//   <config>/plugins/known_marketplaces.json   the marketplaces, where each is cloned, when last updated
+//   <config>/plugins/installed_plugins.json    what is installed: version, commit, folder, scope
+//   <marketplace>/.claude-plugin/marketplace.json   what a marketplace offers (source, sha, version)
+//   <cache>/<marketplace>/<plugin>/<version>/.in_use/<pid>   the engine's marker: this process loaded that version
+//   settings: enabledPlugins                   which installed plugins are enabled
+// Changing is done through the CLI alone, by argument vector (never a shell):
+//   claude plugin marketplace update <marketplace>
+//   claude plugin update|install|enable|disable <plugin>@<marketplace>
+// and `claude plugin list --json` adds the sources the files do not name.
+
+// ---------------------------------------------------------------- Types
+
+// What the person set for a marketplace: whether the model may change things from it
+// (absent: the default), and their note for it.
+type Pref = { allow?: boolean; note?: string; noteBy?: 'user' | 'model'; noteAt?: string }
+type Prefs = Record<string, Pref>
+
+// One plugin as a marketplace offers it. path: a source inside the marketplace's own folder.
+type CatalogEntry = { name: string; version: string | null; sha: string | null; path: string | null }
+
+type Market = {
+  name: string
+  source: string // "github owner/repo", as known_marketplaces.json names it
+  repo: string | null // owner/repo, else the URL or path: what the default-block patterns match
+  location: string | null
+  updatedAt: number | null
+  catalog: Map<string, CatalogEntry> | null // null: not readable
+  allowed: boolean
+  byUser: boolean // the person set it; else the default
+  pref: Pref
+}
+
+type Install = {
+  id: string // name@marketplace
+  name: string
+  market: string
+  scope: string
+  version: string | null
+  sha: string | null
+  path: string | null
+  dir: string // the folder name of the installed version: what a loaded version is compared with
+  enabled: boolean
+}
+
+type State = 'current' | 'behind' | 'unknown' | 'gone'
+
+type Row = Install & {
+  // The version folder this session has loaded; null: none; undefined: not known (or disabled).
+  loaded: string | null | undefined
+  reload: boolean // enabled, and another version is loaded than installed (or none)
+  state: State
+  want: string // what the marketplace has, as text
+  allowed: boolean // its marketplace is approved
+}
+
+type Relation = 'newer' | 'older' | 'same' | 'different' | 'unknown'
+
+// The same plugin name in another marketplace than the one it is used from.
+type Alt = { market: string; version: string | null; sha: string | null; relation: Relation; allowed: boolean; installed: Row | null }
+type Dup = { name: string; base: Row; alts: Alt[] }
+
+type MarketRow = Market & {
+  total: number
+  installed: number
+  missing: string[] // offered here, installed from nowhere
+  ageMs: number | null
+  stale: boolean
+}
+
+type Report = {
+  at: number
+  dir: string | null
+  knownRead: boolean
+  installedRead: boolean
+  markets: MarketRow[]
+  rows: Row[]
+  dups: Dup[]
+  loadedHow: 'markers' | 'snapshot' | 'unknown'
+}
+
+type Findings = { reload: Row[]; behind: Row[]; stale: MarketRow[]; missing: MarketRow[]; newer: Dup[]; key: string }
+
+// ---------------------------------------------------------------- Constants
+
+const PREFIX = 'mcp__plugin-manager__'
+const T_STATUS = 'mcp__plugin-manager__status'
+const T_UPDATE = 'mcp__plugin-manager__update'
+const T_INSTALL = 'mcp__plugin-manager__install'
+const T_SWITCH = 'mcp__plugin-manager__switch_source'
+const T_RELOAD = 'mcp__plugin-manager__reload'
+const T_NOTE = 'mcp__plugin-manager__note'
+const COMMAND = 'plugin-manager'
+const RELOAD_COMMAND = 'reload-plugins'
+
+const MINUTE = 60_000
+const DAY = 24 * 60 * MINUTE
+const CLI_TIMEOUT_MS = 5 * MINUTE // an install or update clones a repository
+const LIST_TIMEOUT_MS = 20_000
+const REFRESH_GAP_MS = MINUTE // a marketplace is fetched at most this often
+const STAT_GAP_MS = MINUTE // between two looks at the files' mtimes while the model works
+const RELOAD_DELAY_MS = 1_000 // after the turn has ended, before /reload-plugins
+const RELOAD_GRACE_MS = 5_000 // a fresh copy of the module waits this long for the old one to send the resume prompt
+const RELOAD_KEPT_MS = 10 * MINUTE // a kept reload older than this is nobody's any more
+const MISSING_SHOWN = 12
+const SEEN_PER_PLUGIN = 30
+const STORE_MARKETS = 'marketplaces'
+const STORE_SEEN = 'seen'
+const RELOAD = { plugin: 'plugin-manager', key: 'reload' } as const
+const LOADED = { plugin: 'plugin-manager', key: 'loaded' } as const
+
+// A plugin's or marketplace's name as this plugin passes it on: it starts with a letter or
+// digit (never an option to the CLI) and holds nothing a path or a shell could read.
+const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+const NOTES_RULE =
+  'A marketplace\'s note is the user\'s instruction for it (e.g. "keep every plugin from here installed and current"): follow it when ' +
+  'you see something pending there – the plugin does not enforce it, you do. A note by a model is one a model left; the user\'s word wins over it.'
+
+const BRIEFING = [
+  '# Plugin manager',
+  'The plugin-manager plugin lets you look after Claude Code\'s plugins yourself.',
+  `- ${T_STATUS}: the marketplaces (source, last update, approved or not, the user's note) and the installed plugins – installed version, what the marketplace has, what this session has loaded, the same plugin in other marketplaces, plugins not installed. It reads local files; refresh=true fetches the approved marketplaces first.`,
+  `- ${T_UPDATE}: updates one plugin, a marketplace's plugins or all. ${T_INSTALL}: installs a plugin. ${T_SWITCH}: moves a plugin to the marketplace you name (installs or enables it there, disables the other source).`,
+  `- ${T_RELOAD}: runs /reload-plugins when your turn ends (never mid-turn), then sends you what is loaded and your resumePrompt. An update, install or switch is not in effect in this session before that.`,
+  `- ${T_NOTE}: reads or sets a marketplace's note. ${NOTES_RULE} Change a note only when the user asks you to or agrees; they are told when you do.`,
+  '- A marketplace that is NOT approved is off limits: do not install, update or switch from it, with these tools or any other way (the tools refuse). Tell the user what is pending there and that /plugin-manager allow <marketplace> approves it. You never add or remove a marketplace.',
+  '- Now and then a line or a short block starting [Plugin manager] tells you what is pending: a stale marketplace, a plugin behind its marketplace, a newer version installed than loaded, a plugin not installed from a marketplace with a note. They are readings and suggestions: act at a clean point of your work, reload once you can end the turn.',
+].join('\n')
+
+// ---------------------------------------------------------------- State of the module
+
+let allowModelChanges = true
+let defaultBlocked: string[] = []
+let staleMs = DAY
+let staleDays = 1
+let hintMs = 60 * MINUTE
+let configuredLanguage = 'auto'
+let configuredExe = ''
+let userLang: Lang = 'en' // what the person reads; the model reads English
+let prefs: Prefs | null = null
+let seen: Record<string, Record<string, string>> | null = null // plugin -> commit -> version, as installed here once
+let pidKnown: string | null | undefined // the engine's process id; undefined: not looked yet
+let busy = false // a turn of the main loop runs
+let pending: KeptReload | null = null // the reload scheduled for the end of the turn
+let queue: Promise<unknown> = Promise.resolve() // changes run one at a time
+let lastRefresh = new Map<string, number>() // marketplace -> when it was last fetched here
+let lastCheckAt = Number.NEGATIVE_INFINITY
+let lastStatAt = Number.NEGATIVE_INFINITY
+let lastMtimes = ''
+let found: Findings | null = null
+let hintedKey = ''
+let hintedAt = Number.NEGATIVE_INFINITY
+
+// ---------------------------------------------------------------- Small helpers
+
+async function safe<T>(fn: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await fn()
+  } catch {
+    return undefined
+  }
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+function toast($: EngineInterface, text: string): void {
+  void Promise.resolve()
+    .then(() => $.ui.toast(text))
+    .catch(() => undefined)
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+function str(v: unknown): string | null {
+  return typeof v === 'string' && v ? v : null
+}
+
+function trimSlash(p: string): string {
+  return p.replace(/[\\/]+$/, '')
+}
+
+function baseName(p: string): string {
+  return trimSlash(p).split(/[\\/]/).pop() ?? ''
+}
+
+function parentDir(p: string): string {
+  return trimSlash(p).replace(/[\\/][^\\/]*$/, '')
+}
+
+function serial<T>(fn: () => Promise<T>): Promise<T> {
+  const run = queue.then(fn, fn)
+  queue = run.catch(() => undefined)
+  return run
+}
+
+async function now($: EngineInterface): Promise<number> {
+  return (await safe(() => $.clock.now())) ?? Date.now()
+}
+
+function fmtSpan(ms: number, lang: Lang = 'en'): string {
+  const min = Math.max(0, Math.round(ms / MINUTE))
+  if (min < 60) return msg(lang, 'min')(min)
+  const h = Math.floor(min / 60)
+  if (h < 48) return msg(lang, 'hmin')(h, min % 60)
+  return msg(lang, 'dh')(Math.floor(h / 24), h % 24)
+}
+
+function short(sha: string): string {
+  return sha.slice(0, 7)
+}
+
+function sameSha(a: string, b: string): boolean {
+  const x = a.toLowerCase()
+  const y = b.toLowerCase()
+  return x.startsWith(y) || y.startsWith(x)
+}
+
+// 1 where a is the higher version, -1 the lower, 0 the same; null where they cannot be
+// ordered (no leading numbers, or the same numbers with different tails).
+function cmpVersion(a: string, b: string): number | null {
+  if (a === b) return 0
+  const pa = /^v?(\d+(?:\.\d+)*)/.exec(a)
+  const pb = /^v?(\d+(?:\.\d+)*)/.exec(b)
+  if (!pa || !pb) return null
+  const na = pa[1]!.split('.').map(Number)
+  const nb = pb[1]!.split('.').map(Number)
+  for (let i = 0; i < Math.max(na.length, nb.length); i++) {
+    const d = (na[i] ?? 0) - (nb[i] ?? 0)
+    if (d !== 0) return d > 0 ? 1 : -1
+  }
+  return null
+}
+
+function parseTime(v: unknown): number | null {
+  const t = typeof v === 'string' ? Date.parse(v) : Number.NaN
+  return Number.isFinite(t) ? t : null
+}
+
+// One line of what a program said: no colours, no line breaks, not endless.
+function oneLine(text: string, max = 300): string {
+  const t = text
+    .replace(/\u001b\[[0-9;]*[A-Za-z]/g, '')
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean)
+    .join(' · ')
+  return t.length > max ? `${t.slice(0, max)}…` : t
+}
+
+// The person's language: the option, else Claude Code's language setting, else the
+// system's (LANG), else English.
+async function resolveLang($: EngineInterface): Promise<Lang> {
+  const chosen = langOf(configuredLanguage === 'auto' ? '' : configuredLanguage)
+  if (chosen) return chosen
+  const setting = await safe(() => $.settings.read({ key: 'language' }))
+  const fromSetting = langOf(typeof setting === 'string' ? setting : '')
+  if (fromSetting) return fromSetting
+  for (const v of [await safe(() => $.env.get('LC_ALL')), await safe(() => $.env.get('LC_MESSAGES')), await safe(() => $.env.get('LANG'))]) {
+    const l = langOf(v)
+    if (l) return l
+  }
+  return 'en'
+}
+
+async function sessionId($: EngineInterface): Promise<string> {
+  return (await safe(() => $.session.id())) ?? ''
+}
+
+// ---------------------------------------------------------------- Where things are
+
+// <Claude config dir>/plugins: CLAUDE_CONFIG_DIR, else ~/.claude (USERPROFILE on Windows).
+async function pluginsDir($: EngineInterface): Promise<string | null> {
+  const dir = await safe(() => $.env.get('CLAUDE_CONFIG_DIR'))
+  if (dir) return `${trimSlash(dir)}/plugins`
+  const windows = (await safe(() => $.env.get('OS'))) === 'Windows_NT'
+  const h = windows
+    ? (await safe(() => $.env.get('USERPROFILE'))) || (await safe(() => $.env.get('HOME')))
+    : (await safe(() => $.env.get('HOME'))) || (await safe(() => $.env.get('USERPROFILE')))
+  return h ? `${trimSlash(h)}/.claude/plugins` : null
+}
+
+// The program `claude plugin …` runs through: the option, else the one this session runs,
+// else `claude` on the PATH.
+async function claudeExe($: EngineInterface): Promise<string> {
+  return configuredExe || (await safe(() => $.env.get('CLAUDE_CODE_EXECPATH'))) || 'claude'
+}
+
+// The engine's process id, as its in-use markers are named.
+async function enginePid($: EngineInterface): Promise<string | null> {
+  if (pidKnown !== undefined) return pidKnown
+  const pid = (await safe(() => $.env.get('CLAUDE_PID'))) || (await safe(() => $.process.hookEnv()))?.CLAUDE_PID || ''
+  pidKnown = /^\d+$/.test(pid) ? pid : null
+  return pidKnown
+}
+
+async function readJson($: EngineInterface, path: string): Promise<unknown> {
+  const text = await safe(() => $.fs.read(path))
+  if (typeof text !== 'string') return null
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
+// ---------------------------------------------------------------- The person's settings per marketplace
+
+async function ensurePrefs($: EngineInterface): Promise<Prefs> {
+  if (prefs) return prefs
+  const stored = await safe(() => $.store.get(STORE_MARKETS))
+  prefs = {}
+  if (isObject(stored)) for (const [name, p] of Object.entries(stored)) if (isObject(p)) prefs[name] = { ...(p as Pref) }
+  return prefs
+}
+
+async function savePref($: EngineInterface, name: string, change: (p: Pref) => void): Promise<Pref> {
+  const all = { ...(await ensurePrefs($)) }
+  const p: Pref = { ...(all[name] ?? {}) }
+  change(p)
+  if (Object.keys(p).length === 0) delete all[name]
+  else all[name] = p
+  prefs = all
+  await $.store.set(STORE_MARKETS, all)
+  return p
+}
+
+// Sets a marketplace's note, or removes it where the text is empty.
+async function setNote($: EngineInterface, name: string, text: string, by: 'user' | 'model'): Promise<string | null> {
+  const note = text.trim().replace(/\s*\n\s*/g, ' · ')
+  const at = new Date(await now($)).toISOString()
+  const p = await savePref($, name, pref => {
+    if (note) {
+      pref.note = note
+      pref.noteBy = by
+      pref.noteAt = at
+    } else {
+      delete pref.note
+      delete pref.noteBy
+      delete pref.noteAt
+    }
+  })
+  return p.note ?? null
+}
+
+// The note as the model reads it, in English, with who wrote it.
+function noteForModel(p: Pref): string | null {
+  return p.note ? `Note (by ${p.noteBy === 'model' ? 'a model' : 'the user'}): ${p.note}` : null
+}
+
+function matches(pattern: string, value: string): boolean {
+  const v = value.toLowerCase()
+  return pattern.endsWith('*') ? v.startsWith(pattern.slice(0, -1)) : v === pattern
+}
+
+function blockedByDefault(name: string, repo: string | null): boolean {
+  return defaultBlocked.some(p => matches(p, name) || (repo !== null && matches(p, repo)))
+}
+
+// owner/repo of a GitHub source (also from its URL), else the URL or path as it is.
+function repoOf(source: Record<string, unknown>): string | null {
+  const repo = str(source.repo)
+  if (repo) return repo
+  const url = str(source.url)
+  if (url) {
+    const m = /github\.com[:/]+([^/]+\/[^/]+?)(?:\.git)?\/?$/i.exec(url)
+    return m ? m[1]! : url
+  }
+  return str(source.path)
+}
+
+// ---------------------------------------------------------------- Reading what is there
+
+async function readCatalog($: EngineInterface, location: string | null): Promise<Map<string, CatalogEntry> | null> {
+  if (!location) return null
+  const path = /\.json$/i.test(location) ? location : `${location}/.claude-plugin/marketplace.json`
+  const doc = await readJson($, path)
+  if (!isObject(doc) || !Array.isArray(doc.plugins)) return null
+  const catalog = new Map<string, CatalogEntry>()
+  for (const p of doc.plugins) {
+    if (!isObject(p)) continue
+    const name = str(p.name)
+    if (!name) continue
+    const source = p.source
+    catalog.set(name, {
+      name,
+      version: str(p.version),
+      sha: isObject(source) ? str(source.sha) : null,
+      path: typeof source === 'string' ? source : null,
+    })
+  }
+  return catalog
+}
+
+// A source path inside the marketplace's folder, without ./ – null where it would leave it.
+function insidePath(rel: string): string | null {
+  const parts = rel.split('/').filter(p => p && p !== '.')
+  if (/^[\\/]|^[A-Za-z]:/.test(rel) || rel.includes('\\') || parts.includes('..')) return null
+  return parts.join('/')
+}
+
+// The version a marketplace offers: its catalog's, else – for a plugin kept inside the
+// marketplace's own folder – the plugin.json there. A plugin pinned to a commit of another
+// repository names no version locally.
+async function entryVersion($: EngineInterface, market: Market, entry: CatalogEntry, cache: Map<string, string | null>): Promise<string | null> {
+  if (entry.version) return entry.version
+  if (entry.path === null || !market.location || /\.json$/i.test(market.location)) return null
+  const key = `${market.name}/${entry.name}`
+  if (cache.has(key)) return cache.get(key) ?? null
+  const rel = insidePath(entry.path)
+  const doc = rel === null ? null : await readJson($, `${market.location}${rel ? `/${rel}` : ''}/.claude-plugin/plugin.json`)
+  const version = isObject(doc) ? str(doc.version) : null
+  cache.set(key, version)
+  return version
+}
+
+// The version folder of this plugin that this process has loaded, by the engine's own
+// marker: <cache>/<marketplace>/<plugin>/<version>/.in_use/<pid>. A marker stays behind
+// in the folder of a version loaded earlier, so the youngest one counts.
+async function loadedDir($: EngineInterface, install: Install, pid: string | null): Promise<string | null> {
+  if (!pid || !install.path) return null
+  const parent = parentDir(install.path)
+  const names = new Set<string>([install.dir])
+  for (const e of (await safe(() => $.fs.list(parent))) ?? []) if (e.kind === 'dir') names.add(e.name)
+  let best: { dir: string; mtimeMs: number } | null = null
+  for (const dir of names) {
+    const st = await safe(() => $.fs.stat(`${parent}/${dir}/.in_use/${pid}`))
+    if (!st) continue
+    if (!best || st.mtimeMs > best.mtimeMs || (st.mtimeMs === best.mtimeMs && dir === install.dir)) best = { dir, mtimeMs: st.mtimeMs }
+  }
+  return best?.dir ?? null
+}
+
+function installsOf(doc: unknown, enabled: Record<string, unknown> | null): Install[] {
+  const out: Install[] = []
+  const plugins = isObject(doc) && isObject(doc.plugins) ? doc.plugins : {}
+  for (const [id, list] of Object.entries(plugins)) {
+    const at = id.lastIndexOf('@')
+    if (at <= 0 || !Array.isArray(list)) continue
+    for (const raw of list) {
+      if (!isObject(raw)) continue
+      const path = str(raw.installPath)
+      const version = str(raw.version)
+      out.push({
+        id,
+        name: id.slice(0, at),
+        market: id.slice(at + 1),
+        scope: str(raw.scope) ?? 'user',
+        version: version === 'unknown' ? null : version,
+        sha: str(raw.gitCommitSha),
+        path,
+        dir: path ? baseName(path) : (version ?? '?'),
+        enabled: enabled ? enabled[id] === true : true,
+      })
+      break // one row per plugin: its first scope
+    }
+  }
+  return out
+}
+
+// ---------------------------------------------------------------- What this session has loaded, without markers
+
+async function owner($: EngineInterface): Promise<string> {
+  return (await enginePid($)) ?? `session:${await sessionId($)}`
+}
+
+async function keptLoaded($: EngineInterface): Promise<KeptLoaded | null> {
+  const v = (await safe(() => $.state.get(LOADED)))?.value
+  return v && v.owner === (await owner($)) ? v : null
+}
+
+// Takes what is installed now as what this process has loaded: right at its start and
+// after a /reload-plugins.
+async function takeSnapshot($: EngineInterface): Promise<void> {
+  const dir = await pluginsDir($)
+  const plugins: Record<string, string> = {}
+  for (const i of installsOf(dir ? await readJson($, `${dir}/installed_plugins.json`) : null, null)) plugins[i.id] = i.dir
+  await safe(async () => $.state.set(LOADED, { owner: await owner($), at: await now($), reloading: false, plugins }))
+}
+
+// ---------------------------------------------------------------- The report
+
+function relate(base: { version: string | null; sha: string | null }, other: { version: string | null; sha: string | null }, known: Record<string, string>): Relation {
+  if (base.sha && other.sha && sameSha(base.sha, other.sha)) return 'same'
+  const otherVersion = other.version ?? (other.sha ? (known[other.sha] ?? null) : null)
+  if (base.version && otherVersion) {
+    const c = cmpVersion(otherVersion, base.version)
+    if (c === 0) return base.sha && other.sha ? 'different' : 'same'
+    if (c !== null) return c > 0 ? 'newer' : 'older'
+  }
+  return base.sha && other.sha ? 'different' : 'unknown'
+}
+
+function what(version: string | null, sha: string | null, lang: Lang = 'en'): string {
+  if (version && sha) return `${version} (${short(sha)})`
+  return version ?? (sha ? short(sha) : msg(lang, 'versionUnknown'))
+}
+
+async function gather($: EngineInterface): Promise<Report> {
+  const at = await now($)
+  const dir = await pluginsDir($)
+  const all = await ensurePrefs($)
+  const knownDoc = dir ? await readJson($, `${dir}/known_marketplaces.json`) : null
+  const installedDoc = dir ? await readJson($, `${dir}/installed_plugins.json`) : null
+  const enabledDoc = await safe(() => $.settings.read({ key: 'enabledPlugins' }))
+  const versions = new Map<string, string | null>()
+
+  const markets: Market[] = []
+  for (const [name, raw] of Object.entries(isObject(knownDoc) ? knownDoc : {})) {
+    if (!isObject(raw)) continue
+    const source = isObject(raw.source) ? raw.source : {}
+    const repo = repoOf(source)
+    const location = str(raw.installLocation)
+    const pref = all[name] ?? {}
+    const byUser = typeof pref.allow === 'boolean'
+    markets.push({
+      name,
+      source: `${str(source.source) ?? 'unknown'} ${repo ?? ''}`.trim(),
+      repo,
+      location: location ? trimSlash(location) : null,
+      updatedAt: parseTime(raw.lastUpdated),
+      catalog: await readCatalog($, location ? trimSlash(location) : null),
+      allowed: byUser ? pref.allow === true : !blockedByDefault(name, repo),
+      byUser,
+      pref,
+    })
+  }
+  const marketOf = (name: string) => markets.find(m => m.name === name)
+
+  const installs = installsOf(installedDoc, isObject(enabledDoc) ? enabledDoc : null)
+
+  // Commit -> version, as far as this machine has had them installed: what tells an older
+  // pin in another marketplace from a newer one.
+  if (!seen) {
+    const stored = await safe(() => $.store.get(STORE_SEEN))
+    seen = {}
+    if (isObject(stored)) for (const [name, m] of Object.entries(stored)) if (isObject(m)) seen[name] = { ...(m as Record<string, string>) }
+  }
+  let learned = false
+  for (const i of installs) {
+    if (!i.sha || !i.version) continue
+    const m = (seen[i.name] ??= {})
+    if (m[i.sha] === i.version) continue
+    m[i.sha] = i.version
+    for (const old of Object.keys(m).slice(0, Math.max(0, Object.keys(m).length - SEEN_PER_PLUGIN))) delete m[old]
+    learned = true
+  }
+  if (learned) await safe(() => $.store.set(STORE_SEEN, seen))
+
+  const pid = await enginePid($)
+  const marks = new Map<string, string | null>()
+  for (const i of installs) if (i.enabled) marks.set(i.id, await loadedDir($, i, pid))
+  const markersWork = [...marks.values()].some(v => v !== null)
+  const kept = markersWork ? null : await keptLoaded($)
+  const loadedHow: Report['loadedHow'] = markersWork ? 'markers' : kept ? 'snapshot' : 'unknown'
+
+  const rows: Row[] = []
+  for (const i of installs) {
+    const market = marketOf(i.market)
+    const entry = market?.catalog?.get(i.name)
+    let state: State = 'unknown'
+    let want = ''
+    if (market?.catalog && !entry) state = 'gone'
+    else if (market && entry) {
+      const version = (await entryVersion($, market, entry, versions)) ?? (entry.sha ? (seen[i.name]?.[entry.sha] ?? null) : null)
+      want = what(version, entry.sha)
+      if (entry.sha && i.sha) state = sameSha(entry.sha, i.sha) ? 'current' : 'behind'
+      else if (version && i.version) {
+        // Ahead of the catalog counts as current: there is nothing to fetch.
+        const c = cmpVersion(version, i.version)
+        state = c === 0 || c === -1 ? 'current' : 'behind'
+      }
+    }
+    const loaded = !i.enabled ? undefined : markersWork ? (marks.get(i.id) ?? null) : kept ? (kept.plugins[i.id] ?? null) : undefined
+    rows.push({ ...i, loaded, reload: i.enabled && loaded !== undefined && loaded !== i.dir, state, want, allowed: market?.allowed ?? false })
+  }
+
+  const dups: Dup[] = []
+  for (const name of [...new Set(rows.map(r => r.name))].sort()) {
+    const mine = rows.filter(r => r.name === name)
+    const base = mine.find(r => r.enabled) ?? mine[0]!
+    const alts: Alt[] = []
+    for (const m of markets) {
+      if (m.name === base.market) continue
+      const entry = m.catalog?.get(name)
+      const installed = mine.find(r => r.market === m.name) ?? null
+      if (!entry && !installed) continue
+      const sha = entry ? entry.sha : (installed?.sha ?? null)
+      const offered = entry ? await entryVersion($, m, entry, versions) : (installed?.version ?? null)
+      const version = offered ?? (sha ? (seen[name]?.[sha] ?? null) : null) // a commit this machine had installed once
+      alts.push({ market: m.name, version, sha, relation: relate(base, { version, sha }, seen[name] ?? {}), allowed: m.allowed, installed })
+    }
+    if (alts.length > 0) dups.push({ name, base, alts })
+  }
+
+  const installedNames = new Set(rows.map(r => r.name))
+  const marketRows: MarketRow[] = markets.map(m => {
+    const ageMs = m.updatedAt === null ? null : Math.max(0, at - m.updatedAt)
+    return {
+      ...m,
+      total: m.catalog?.size ?? 0,
+      installed: rows.filter(r => r.market === m.name).length,
+      missing: [...(m.catalog?.keys() ?? [])].filter(n => !installedNames.has(n)).sort(),
+      ageMs,
+      stale: ageMs !== null && ageMs > staleMs,
+    }
+  })
+
+  return { at, dir, knownRead: isObject(knownDoc), installedRead: isObject(installedDoc), markets: marketRows, rows, dups, loadedHow }
+}
+
+function isTwoActive(d: Dup): boolean {
+  return d.base.enabled && d.alts.some(a => a.installed?.enabled)
+}
+
+// The marketplaces and plugins as text. `forModel`: in English, naming its tools and what
+// it may do; else in the person's language, naming their commands.
+function render(r: Report, lang: Lang, forModel: boolean, extra: string[] = []): string {
+  const t = <K extends Parameters<typeof msg>[1]>(key: K) => msg(lang, key)
+  const lines: string[] = [t('header')(r.markets.length, r.rows.length)]
+  lines.push(`${t('readLocal')} ${forModel ? 'refresh=true fetches the approved marketplaces first.' : t('refreshHint')}`, '')
+
+  lines.push(t('marketsTitle'))
+  if (r.markets.length === 0) lines.push(t('noMarkets'))
+  for (const m of r.markets) {
+    const approval = m.allowed
+      ? t(m.byUser ? 'approvedByUser' : 'approved')
+      : forModel
+        ? `NOT approved – you may not install, update or switch from it (the user approves it with /${COMMAND} allow ${m.name})`
+        : t(m.byUser ? 'notApprovedByUser' : 'notApproved')
+    const parts = [
+      m.source,
+      m.ageMs === null ? t('updatedUnknown') : t('updatedAgo')(fmtSpan(m.ageMs, lang)),
+      ...(m.stale ? [t('stale')(staleDays)] : []),
+      approval,
+      m.catalog ? t('counts')(m.total, m.installed) : t('catalogUnreadable'),
+    ]
+    lines.push(`▸ ${m.name} – ${parts.join(' · ')}`)
+    if (m.pref.note) lines.push(`└ ${forModel ? noteForModel(m.pref) : t('note')(m.pref.noteBy === 'model', m.pref.note)}`)
+    if (m.allowed && m.missing.length > 0) {
+      const shown = m.missing.slice(0, MISSING_SHOWN).join(', ')
+      const more = m.missing.length - MISSING_SHOWN
+      lines.push(`└ ${t('notInstalled')(more > 0 ? `${shown} ${t('andMore')(more)}` : shown)}${forModel ? ` → ${T_INSTALL}, where the note or the user asks for it` : ''}`)
+    }
+  }
+  lines.push('')
+
+  const attention: string[] = []
+  for (const row of r.rows.filter(x => x.reload)) {
+    const text = row.loaded ? t('rowReload')(row.id, row.loaded, row.dir) : t('rowNotLoaded')(row.id, row.dir)
+    attention.push(`${text} → ${forModel ? T_RELOAD : t('doReload')}`)
+  }
+  for (const row of r.rows.filter(x => x.state === 'behind')) {
+    const text = t('rowBehind')(row.id, what(row.version, row.sha, lang), row.want)
+    const action = !forModel ? t('doUpdate')(row.id) : row.allowed ? T_UPDATE : `its marketplace is not approved: tell the user (/${COMMAND} update ${row.id})`
+    attention.push(`${text} → ${action}`)
+  }
+  for (const row of r.rows.filter(x => x.state === 'gone')) attention.push(t('rowGone')(row.id))
+  for (const d of r.dups.filter(isTwoActive)) {
+    const list = [d.base.id, ...d.alts.filter(a => a.installed?.enabled).map(a => a.installed!.id)].join(', ')
+    attention.push(`${t('rowTwoActive')(d.name, list)}${forModel ? ` → ${T_SWITCH} leaves one` : ''}`)
+  }
+  for (const d of r.dups) {
+    for (const a of d.alts.filter(x => x.relation === 'newer')) {
+      const text = `${t('dupActive')(d.name, `${d.base.market} ${what(d.base.version, d.base.sha, lang)}`)} · ${t('dupAlso')(a.market, what(a.version, a.sha, lang), t('relNewer'))}`
+      attention.push(`${text}${forModel ? ` → ${a.allowed ? T_SWITCH : `${a.market} is not approved: tell the user`}` : ''}`)
+    }
+  }
+  if (attention.length === 0) lines.push(t('allGood'))
+  else lines.push(t('attentionTitle')(attention.length), ...attention.map(a => `• ${a}`))
+
+  if (r.dups.length > 0) {
+    const relation = { newer: t('relNewer'), older: t('relOlder'), same: t('relSame'), different: t('relDifferent'), unknown: t('relUnknown') }
+    lines.push('', t('dupTitle')(r.dups.length))
+    for (const d of r.dups) {
+      const where = `${d.base.market} ${what(d.base.version, d.base.sha, lang)}`
+      const also = d.alts.map(a => {
+        const tags = [relation[a.relation], ...(a.installed && !a.installed.enabled ? [t('dupInstalledOff')] : []), ...(a.allowed ? [] : [t('dupNotApproved')])]
+        return t('dupAlso')(a.market, what(a.version, a.sha, lang), tags.join(', '))
+      })
+      lines.push(`• ${[t(d.base.enabled ? 'dupActive' : 'dupNoneActive')(d.name, where), ...also].join(' · ')}`)
+    }
+  }
+
+  const list = (rows: Row[]) => rows.map(x => `${x.id} ${x.version ?? x.dir}`).join(' · ')
+  const current = r.rows.filter(x => x.enabled && x.state === 'current' && !x.reload)
+  const unknown = r.rows.filter(x => x.enabled && x.state === 'unknown' && !x.reload)
+  const disabled = r.rows.filter(x => !x.enabled)
+  lines.push('')
+  if (current.length > 0) lines.push(`${t('currentTitle')(current.length)}: ${list(current)}`)
+  if (unknown.length > 0) lines.push(`${t('unknownTitle')(unknown.length)}: ${list(unknown)}`)
+  if (disabled.length > 0) lines.push(`${t('disabledTitle')(disabled.length)}: ${list(disabled)}`)
+  if (extra.length > 0) lines.push('', t('otherTitle'), ...extra.map(x => `• ${x}`))
+  if (forModel && !allowModelChanges) lines.push('', 'The user turned off changes by you (option allowModelChanges): you can look and reload, not update, install or switch.')
+  while (lines[lines.length - 1] === '') lines.pop()
+  return lines.join('\n')
+}
+
+// ---------------------------------------------------------------- The CLI
+
+const CLI_VERBS = new Set(['list', 'install', 'update', 'enable', 'disable'])
+
+// Runs `claude plugin <args>`: only the verbs named above, and `marketplace update`.
+async function cli($: EngineInterface, args: readonly string[], timeoutMs = CLI_TIMEOUT_MS): Promise<{ ok: boolean; text: string; stdout: string }> {
+  const isMarketUpdate = args[0] === 'marketplace' && args[1] === 'update' && args.length === 3
+  if (!isMarketUpdate && !CLI_VERBS.has(args[0] ?? '')) throw new Error(`plugin manager does not run "claude plugin ${args[0] ?? ''}"`)
+  try {
+    const r = await $.process.run([await claudeExe($), 'plugin', ...args], { timeoutMs })
+    const ok = r.exitCode === 0
+    return { ok, text: oneLine(ok ? r.stdout || r.stderr : [r.stderr, r.stdout].filter(s => s.trim()).join('\n') || `exit code ${r.exitCode}`), stdout: r.stdout }
+  } catch (err) {
+    return { ok: false, text: oneLine(errorText(err)), stdout: '' }
+  }
+}
+
+// What `claude plugin list --json` names beside the installed plugins of the files: a
+// plugin synced from claude.ai that a local one shadows, and the like.
+async function otherSources($: EngineInterface, r: Report): Promise<string[]> {
+  const res = await cli($, ['list', '--json'], LIST_TIMEOUT_MS)
+  if (!res.ok) return []
+  let doc: unknown
+  try {
+    doc = JSON.parse(res.stdout)
+  } catch {
+    return []
+  }
+  const known = new Set(r.rows.map(x => x.id))
+  const out: string[] = []
+  for (const p of Array.isArray(doc) ? doc : []) {
+    if (!isObject(p)) continue
+    const id = str(p.id)
+    if (!id || known.has(id) || id.endsWith('@builtin') || id.endsWith('@inline')) continue
+    const notes = Array.isArray(p.notes) ? p.notes.filter((n): n is string => typeof n === 'string') : []
+    const version = str(p.version)
+    out.push(oneLine(`${id}${version && version !== 'unknown' ? ` ${version}` : ''} (${str(p.scope) ?? 'scope unknown'}, ${p.enabled === true ? 'enabled' : 'disabled'})${notes.length ? ` – ${notes.join(' ')}` : ''}`, 400))
+  }
+  return out
+}
+
+// Fetches marketplaces from their sources; one at most every REFRESH_GAP_MS.
+async function refreshMarkets($: EngineInterface, names: readonly string[], lang: Lang): Promise<string[]> {
+  const lines: string[] = []
+  for (const name of names) {
+    if (!NAME.test(name)) continue
+    const at = await now($)
+    if (at - (lastRefresh.get(name) ?? Number.NEGATIVE_INFINITY) < REFRESH_GAP_MS) continue
+    const res = await cli($, ['marketplace', 'update', name])
+    if (res.ok) lastRefresh.set(name, at)
+    lines.push(res.ok ? msg(lang, 'opRefreshed')(name) : msg(lang, 'opRefreshFailed')(name, res.text))
+  }
+  return lines
+}
+
+// ---------------------------------------------------------------- Changes
+
+type Target = { kind: 'all' } | { kind: 'market'; name: string } | { kind: 'plugins'; ids: string[] }
+type Changed = { lines: string[]; changed: string[]; attempted: number; report: Report }
+
+function notLoadedLine(report: Report, ids: readonly string[], lang: Lang, forModel: boolean): string | null {
+  const waiting = report.rows.filter(x => x.reload && ids.includes(x.id)).map(x => `${x.id} ${x.dir}`)
+  if (waiting.length === 0) return null
+  return `${msg(lang, 'opNotLoaded')(waiting.join(', '))} ${forModel ? `Call ${T_RELOAD} when you can end your turn: it loads them.` : msg(lang, 'opReloadUser')}`
+}
+
+// Updates plugins: fetches their marketplaces, then `claude plugin update` for each one
+// that is not on its marketplace's state. `by` the model: approved marketplaces only.
+async function updatePlugins($: EngineInterface, target: Target, by: 'model' | 'user', lang: Lang): Promise<Changed> {
+  const t = <K extends Parameters<typeof msg>[1]>(key: K) => msg(lang, key)
+  const before = await gather($)
+  const lines: string[] = []
+  let rows = before.rows
+  if (target.kind === 'market') rows = rows.filter(x => x.market === target.name)
+  if (target.kind === 'plugins') rows = rows.filter(x => target.ids.includes(x.id))
+  // "All" is the approved marketplaces' plugins, for the person too: one they did not approve
+  // is updated when they name it.
+  const open = rows.filter(x => x.allowed || (by === 'user' && target.kind !== 'all'))
+  const names = new Set(open.map(x => x.market))
+  if (target.kind === 'market') {
+    const m = before.markets.find(x => x.name === target.name)
+    if (m && (m.allowed || by === 'user')) names.add(m.name)
+  }
+  for (const market of new Set(rows.filter(x => !open.includes(x)).map(x => x.market))) {
+    lines.push(t('opSkippedBlocked')(rows.filter(x => x.market === market && !open.includes(x)).map(x => x.name).join(', '), market))
+  }
+  lines.push(...(await refreshMarkets($, [...names], lang)))
+
+  const mid = await gather($)
+  const said = new Map<string, { ok: boolean; text: string }>()
+  for (const row of open) {
+    const fresh = mid.rows.find(x => x.id === row.id)
+    if (!fresh || !NAME.test(fresh.name) || !NAME.test(fresh.market)) continue
+    if (fresh.state === 'current') {
+      lines.push(t('opCurrent')(fresh.id, what(fresh.version, fresh.sha, lang)))
+      continue
+    }
+    said.set(fresh.id, await cli($, ['update', fresh.id]))
+  }
+
+  const after = said.size > 0 ? await gather($) : mid
+  const changed: string[] = []
+  for (const [id, res] of said) {
+    const was = mid.rows.find(x => x.id === id)!
+    const is = after.rows.find(x => x.id === id)
+    if (!res.ok) lines.push(t('opFailed')(id, res.text))
+    else if (is && (is.dir !== was.dir || is.sha !== was.sha)) {
+      changed.push(id)
+      lines.push(t('opUpdated')(id, what(was.version, was.sha, lang), what(is.version, is.sha, lang)))
+    } else lines.push(t('opUnchanged')(id, what(was.version, was.sha, lang), res.text))
+  }
+  if (said.size === 0 && lines.length === 0) lines.push(t('opNothing'))
+  const waiting = notLoadedLine(after, open.map(x => x.id), lang, by === 'model')
+  if (waiting) lines.push(waiting)
+  return { lines, changed, attempted: said.size, report: after }
+}
+
+function splitId(spec: string): { name: string; market: string | null } | null {
+  const at = spec.lastIndexOf('@')
+  const name = at > 0 ? spec.slice(0, at) : spec
+  const market = at > 0 ? spec.slice(at + 1) : null
+  if (!NAME.test(name) || (market !== null && !NAME.test(market))) return null
+  return { name, market }
+}
+
+const HOW_TO_APPROVE = (market: string) =>
+  `The marketplace ${market} is not approved: you may not install, update or switch from it, with this tool or any other way. ` +
+  `Tell the user what you wanted to do there; they approve it with /${COMMAND} allow ${market}, or do it themselves.`
+const CHANGES_OFF = `The user turned off changes by the model (option allowModelChanges). Tell them what is pending; /${COMMAND} update does it.`
+
+// What the model's install answers: { result } or { deny }.
+async function installPlugin($: EngineInterface, spec: string, scope: string): Promise<{ result: string } | { deny: string }> {
+  const id = splitId(spec)
+  if (!id) return { deny: `Plugin manager: "${spec}" is not a plugin name (letters, digits, . _ - only; name@marketplace).` }
+  const r = await gather($)
+  const offering = r.markets.filter(m => m.catalog?.has(id.name))
+  let market = id.market ? r.markets.find(m => m.name === id.market) : undefined
+  if (id.market && !market) return { deny: `Plugin manager: no marketplace "${id.market}" (known: ${r.markets.map(m => m.name).join(', ') || 'none'}). Adding a marketplace is the user's to do.` }
+  if (!market) {
+    const open = offering.filter(m => m.allowed)
+    if (open.length === 1) market = open[0]!
+    else if (open.length > 1) return { deny: `Plugin manager: ${id.name} is offered by ${open.map(m => m.name).join(', ')} – name one: ${id.name}@<marketplace>.` }
+    else if (offering.length > 0) return { deny: HOW_TO_APPROVE(offering[0]!.name) }
+    else return { deny: `Plugin manager: no known marketplace offers "${id.name}" (${T_STATUS} with refresh=true fetches them anew).` }
+  }
+  if (!market.allowed) return { deny: HOW_TO_APPROVE(market.name) }
+  if (!market.catalog?.has(id.name)) return { deny: `Plugin manager: ${market.name} does not offer "${id.name}" (${T_STATUS} with refresh=true fetches it anew).` }
+  const full = `${id.name}@${market.name}`
+  const mine = r.rows.filter(x => x.name === id.name)
+  const there = mine.find(x => x.market === market.name)
+  const active = mine.find(x => x.enabled && x.market !== market.name)
+  if (active) return { deny: `Plugin manager: ${id.name} is already active from ${active.market} (${active.id}). ${T_SWITCH} moves it to ${market.name}.` }
+  if (there?.enabled) return { result: `${full} is already installed and enabled (${what(there.version, there.sha)}).${there.reload ? ` It is not loaded in this session yet: call ${T_RELOAD}.` : ''}` }
+  const res = there ? await cli($, ['enable', full]) : await cli($, ['install', full, ...(scope !== 'user' ? ['--scope', scope] : [])])
+  if (!res.ok) return { deny: `Plugin manager: ${there ? 'enabling' : 'installing'} ${full} failed – ${res.text}` }
+  const after = await gather($)
+  const now_ = after.rows.find(x => x.id === full)
+  noteHinted(after)
+  toast($, msg(userLang, 'toastInstalled')(full))
+  return {
+    result: `${there ? 'Enabled' : 'Installed'} ${full}${now_ ? ` ${what(now_.version, now_.sha)}` : ''}. It is not loaded in this session yet: call ${T_RELOAD} when you can end your turn.`,
+  }
+}
+
+async function switchSource($: EngineInterface, name: string, marketName: string): Promise<{ result: string } | { deny: string }> {
+  if (!NAME.test(name) || !NAME.test(marketName)) return { deny: 'Plugin manager: name the plugin and the marketplace (letters, digits, . _ - only).' }
+  const r = await gather($)
+  const market = r.markets.find(m => m.name === marketName)
+  if (!market) return { deny: `Plugin manager: no marketplace "${marketName}" (known: ${r.markets.map(m => m.name).join(', ') || 'none'}).` }
+  if (!market.allowed) return { deny: HOW_TO_APPROVE(market.name) }
+  const mine = r.rows.filter(x => x.name === name)
+  const target = `${name}@${market.name}`
+  const there = mine.find(x => x.market === market.name)
+  if (!there && !market.catalog?.has(name)) return { deny: `Plugin manager: ${market.name} does not offer "${name}" (${T_STATUS} with refresh=true fetches it anew).` }
+  const others = mine.filter(x => x.enabled && x.market !== market.name)
+  if (there?.enabled && others.length === 0) return { result: `${name} is already active from ${market.name} alone (${what(there.version, there.sha)}).` }
+
+  // The new source first: where that fails, nothing has changed.
+  const steps: string[] = []
+  if (!there?.enabled) {
+    const res = there ? await cli($, ['enable', target]) : await cli($, ['install', target])
+    if (!res.ok) return { deny: `Plugin manager: ${there ? 'enabling' : 'installing'} ${target} failed – ${res.text}. Nothing was changed: ${others.map(x => x.id).join(', ') || 'no source'} stays active.` }
+    steps.push(`${there ? 'enabled' : 'installed'} ${target}`)
+  }
+  const stuck: string[] = []
+  for (const o of others) {
+    if (!NAME.test(o.market)) continue
+    const res = await cli($, ['disable', o.id])
+    if (res.ok) steps.push(`disabled ${o.id} (still installed)`)
+    else stuck.push(`${o.id} (${res.text})`)
+  }
+  const after = await gather($)
+  const now_ = after.rows.find(x => x.id === target)
+  noteHinted(after)
+  toast($, msg(userLang, 'toastSwitched')(name, market.name))
+  return {
+    result:
+      `${name} now comes from ${market.name}${now_ ? ` (${what(now_.version, now_.sha)})` : ''}: ${steps.join(', ')}.` +
+      (stuck.length ? ` Could NOT disable ${stuck.join(', ')}: two sources are enabled – tell the user.` : '') +
+      ` This session still runs what it loaded: call ${T_RELOAD} when you can end your turn.`,
+  }
+}
+
+// ---------------------------------------------------------------- Hints
+
+function findingsOf(r: Report): Findings {
+  const f = {
+    reload: r.rows.filter(x => x.reload),
+    behind: r.rows.filter(x => x.enabled && x.state === 'behind' && x.allowed),
+    stale: r.markets.filter(m => m.stale && m.allowed),
+    missing: r.markets.filter(m => m.allowed && !!m.pref.note && m.missing.length > 0),
+    newer: r.dups.filter(d => d.base.enabled && d.alts.some(a => a.relation === 'newer' && a.allowed)),
+  }
+  const parts = [
+    ...f.reload.map(x => `r:${x.id}:${x.loaded ?? ''}>${x.dir}`),
+    ...f.behind.map(x => `b:${x.id}:${x.want}`),
+    ...f.stale.map(m => `s:${m.name}`),
+    ...f.missing.map(m => `m:${m.name}:${m.missing.join(',')}`),
+    ...f.newer.map(d => `n:${d.name}`),
+  ]
+  return { ...f, key: parts.join('|') }
+}
+
+function reloadText(x: Row): string {
+  return x.loaded ? `${x.name} (loaded ${x.loaded}, installed ${x.dir})` : `${x.name} (${x.dir} installed, not loaded)`
+}
+
+function names(list: readonly string[], max = 6): string {
+  return list.length > max ? `${list.slice(0, max).join(', ')} and ${list.length - max} more` : list.join(', ')
+}
+
+// One line, for a tool result while the model works.
+function hintLine(f: Findings): string {
+  const parts: string[] = []
+  if (f.reload.length) parts.push(`reload pending: ${names(f.reload.map(reloadText))}`)
+  if (f.behind.length) parts.push(`behind their marketplace: ${names(f.behind.map(x => x.id))}`)
+  if (f.newer.length) parts.push(`newer in another marketplace: ${names(f.newer.map(d => d.name))}`)
+  if (f.stale.length) parts.push(`marketplaces not updated for ${names(f.stale.map(m => `${m.name} ${fmtSpan(m.ageMs ?? 0)}`))}`)
+  if (f.missing.length) parts.push(`not installed: ${f.missing.map(m => `${names(m.missing, 4)} (${m.name}, see its note)`).join('; ')}`)
+  return `[Plugin manager] ${parts.join(' · ')} – nothing to do right now; at a clean point: ${T_STATUS} has the details and the next steps.`
+}
+
+// A few lines, for a prompt: with what to do about each.
+function hintBlock(f: Findings): string {
+  const lines = ['[Plugin manager · read from local files, no network]']
+  if (f.reload.length) lines.push(`- Reload pending – another version is installed than this session has loaded: ${names(f.reload.map(reloadText), 12)}. ${T_RELOAD} reloads when your turn ends.`)
+  if (f.behind.length) lines.push(`- Behind their marketplace: ${names(f.behind.map(x => `${x.id} (installed ${what(x.version, x.sha)}, marketplace ${x.want})`), 12)}. ${T_UPDATE} updates them.`)
+  if (f.newer.length) lines.push(`- Newer in another marketplace than the one in use: ${names(f.newer.map(d => d.name), 12)}. ${T_STATUS} shows both; ${T_SWITCH} moves a plugin.`)
+  if (f.stale.length) lines.push(`- Marketplaces not updated for more than ${staleDays} d: ${names(f.stale.map(m => `${m.name} (${fmtSpan(m.ageMs ?? 0)})`), 12)}. ${T_STATUS} with refresh=true fetches them.`)
+  for (const m of f.missing) lines.push(`- Not installed from ${m.name}: ${names(m.missing, 12)}. Its ${noteForModel(m.pref)} – ${T_INSTALL} installs one, if the note asks for it.`)
+  lines.push('These are readings and suggestions, not orders: act when it fits your work, and follow the marketplaces\' notes.')
+  return lines.join('\n')
+}
+
+// The model has just read this state in a tool result: no hint repeats it right away.
+function noteHinted(r: Report): void {
+  found = findingsOf(r)
+  hintedKey = found.key
+  hintedAt = r.at
+  lastCheckAt = r.at
+}
+
+async function mtimes($: EngineInterface): Promise<string> {
+  const dir = await pluginsDir($)
+  if (!dir) return ''
+  const a = (await safe(() => $.fs.stat(`${dir}/installed_plugins.json`)))?.mtimeMs ?? 0
+  const b = (await safe(() => $.fs.stat(`${dir}/known_marketplaces.json`)))?.mtimeMs ?? 0
+  return `${a}/${b}`
+}
+
+// The hint that is due now, if any. It looks at most every hintMs – and at once when the
+// files changed (another session updated something) – and says the same thing at most
+// every hintMs.
+async function dueHint($: EngineInterface, where: 'prompt' | 'tool'): Promise<string | null> {
+  if (hintMs <= 0) return null
+  const at = await now($)
+  let look = at - lastCheckAt >= hintMs
+  if (!look && (where === 'prompt' || at - lastStatAt >= STAT_GAP_MS)) {
+    lastStatAt = at
+    look = (await mtimes($)) !== lastMtimes
+  }
+  if (look) {
+    lastCheckAt = at
+    lastStatAt = at
+    lastMtimes = await mtimes($)
+    found = findingsOf(await gather($))
+  }
+  if (!found || found.key === '') return null
+  if (found.key === hintedKey && at - hintedAt < hintMs) return null
+  hintedKey = found.key
+  hintedAt = at
+  return where === 'prompt' ? hintBlock(found) : hintLine(found)
+}
+
+// ---------------------------------------------------------------- Reload (runs after the turn)
+
+// A host or hook can refuse an engine call by rejecting it or by answering { deny }.
+function refusedBy(result: unknown): void {
+  const deny = (result as { deny?: unknown } | null | undefined)?.deny
+  if (typeof deny === 'string') throw new Error(deny)
+}
+
+async function saveReload($: EngineInterface, job: KeptReload | null): Promise<void> {
+  await safe(() => $.state.set(RELOAD, job))
+}
+
+// Takes the kept reload out of $.state; false where another copy of the module took it.
+async function claim($: EngineInterface, job: KeptReload): Promise<boolean> {
+  const held = await safe(() => $.state.get(RELOAD))
+  if (!held) return true // no state to go by: this copy is the only one that knows
+  if (!held.value || held.value.at !== job.at) return false
+  const r = await safe(() => $.state.set(RELOAD, null, { ifVersion: held.version }))
+  return r ? r.isSet : true
+}
+
+async function deliver($: EngineInterface, job: KeptReload, how: { said: string; failed: string | null; before: Report | null }): Promise<void> {
+  if (!(await claim($, job))) return
+  if (pending?.at === job.at) pending = null
+  const lines: string[] = []
+  if (how.failed !== null) {
+    toast($, msg(userLang, 'toastReloadFailed')(how.failed))
+    lines.push(`[Plugin manager] The plugin reload you scheduled failed (/${RELOAD_COMMAND}: ${how.failed}). This session runs the plugins it had loaded; tell the user if they asked for the reload.`)
+  } else {
+    lines.push(`[Plugin manager] /${RELOAD_COMMAND} ran as you scheduled.${how.said ? ` The engine answered: "${oneLine(how.said, 600)}"` : ''}`)
+  }
+  const after = await safe(() => gather($))
+  if (after) {
+    const was = new Map((how.before?.rows ?? []).map(x => [x.id, x.loaded]))
+    const moved = after.rows.filter(x => x.enabled && x.loaded && was.has(x.id) && was.get(x.id) !== x.loaded)
+    if (moved.length) lines.push(`Now loaded: ${moved.map(x => `${x.id} ${x.loaded}${was.get(x.id) ? ` (was ${was.get(x.id)})` : ' (new)'}`).join(', ')}.`)
+    const still = after.rows.filter(x => x.reload)
+    if (still.length) lines.push(`Still not loaded as installed: ${still.map(reloadText).join(', ')} – ${T_STATUS} has the details.`)
+    else if (how.failed === null && after.loadedHow !== 'unknown') lines.push('Every enabled plugin is loaded in its installed version.')
+    noteHinted(after)
+  }
+  lines.push('', '--- Your resume prompt ---', job.resumePrompt)
+  await $.prompt.submit({ text: lines.join('\n') })
+}
+
+async function runReload($: EngineInterface): Promise<void> {
+  const job = pending
+  if (!job || job.stage !== 'scheduled') return
+  if (busy) return // a new turn is already running: at its end
+  const running: KeptReload = { ...job, stage: 'running' }
+  pending = running
+  await saveReload($, running)
+  const before = (await safe(() => gather($))) ?? null
+  let said = ''
+  let failed: string | null = null
+  try {
+    const r = await $.command.run({ command: RELOAD_COMMAND, args: '' })
+    refusedBy(r)
+    said = (r.text ?? '').trim()
+  } catch (err) {
+    failed = errorText(err)
+  }
+  await deliver($, running, { said, failed, before })
+}
+
+// ---------------------------------------------------------------- /plugin-manager
+
+function marketNames(r: Report): string | null {
+  return r.markets.map(m => m.name).join(', ') || null
+}
+
+async function whereReport($: EngineInterface, lang: Lang): Promise<string> {
+  const t = <K extends Parameters<typeof msg>[1]>(key: K) => msg(lang, key)
+  const r = await gather($)
+  return [
+    t('whereConfig')(r.dir),
+    t('whereFiles')(r.knownRead, r.installedRead),
+    t('whereExe')(await claudeExe($)),
+    t('wherePid')(await enginePid($)),
+    t('whereLoaded')(r.loadedHow),
+    t('whereHints')(Math.round(hintMs / MINUTE), staleDays),
+    t('whereModel')(allowModelChanges),
+  ].join('\n')
+}
+
+// ---------------------------------------------------------------- Registration
+
+export const register: Register = (on, options) => {
+  allowModelChanges = options.allowModelChanges !== false
+  defaultBlocked = String(options.defaultBlocked ?? 'claude-plugins-official, anthropics/*')
+    .split(/[,;\n]/)
+    .map(x => x.trim().toLowerCase())
+    .filter(Boolean)
+  const days = Number(options.staleDays ?? 1)
+  staleDays = Number.isFinite(days) && days > 0 ? days : 1
+  staleMs = staleDays * DAY
+  const minutes = Number(options.hintIntervalMinutes ?? 60)
+  hintMs = Number.isFinite(minutes) && minutes > 0 ? minutes * MINUTE : 0
+  configuredLanguage = String(options.language ?? 'auto').trim().toLowerCase() || 'auto'
+  configuredExe = String(options.claudePath ?? '').trim()
+  userLang = 'en'
+  prefs = null
+  seen = null
+  pidKnown = undefined
+  busy = false
+  pending = null
+  queue = Promise.resolve()
+  lastRefresh = new Map()
+  lastCheckAt = Number.NEGATIVE_INFINITY
+  lastStatAt = Number.NEGATIVE_INFINITY
+  lastMtimes = ''
+  found = null
+  hintedKey = ''
+  hintedAt = Number.NEGATIVE_INFINITY
+
+  on('session.start', async ($, e, next) => {
+    await $.tool.register({
+      name: 'status',
+      description:
+        'Plugin manager: the marketplaces (source, when last updated, approved for you or not, the user\'s note) and the installed ' +
+        'plugins – installed version and commit, what the marketplace has, what this session has loaded, the same plugin in other ' +
+        'marketplaces (which is active, which is newer), plugins not installed. Read from local files; refresh=true fetches the ' +
+        'approved marketplaces from their sources first. Each line that needs something names the next step.',
+      inputSchema: {
+        type: 'object',
+        properties: { refresh: { type: 'boolean', description: 'Fetch the approved marketplaces first (network, a few seconds each).' } },
+        additionalProperties: false,
+      },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'update',
+      description:
+        'Plugin manager: updates installed plugins to what their marketplace has – one plugin, every plugin of one marketplace, ' +
+        'or all. It fetches the marketplaces concerned first. Approved marketplaces only; others are skipped and named. ' +
+        `Updated plugins are in effect after ${T_RELOAD}.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          plugin: { type: 'string', description: 'One plugin: name@marketplace (the bare name where only one is installed).' },
+          marketplace: { type: 'string', description: 'Every installed plugin of this marketplace.' },
+          all: { type: 'boolean', description: 'Every installed plugin of every approved marketplace.' },
+        },
+        additionalProperties: false,
+      },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'install',
+      description:
+        'Plugin manager: installs a plugin from an approved marketplace that is already configured (or enables it where it is ' +
+        `installed but disabled). In effect after ${T_RELOAD}. Install what the user or a marketplace's note asks for.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          plugin: { type: 'string', description: 'name@marketplace (the bare name where only one approved marketplace offers it).' },
+          scope: { type: 'string', enum: ['user', 'project', 'local'], description: 'Where it is installed; user by default.' },
+        },
+        required: ['plugin'],
+        additionalProperties: false,
+      },
+    })
+    await $.tool.register({
+      name: 'switch_source',
+      description:
+        'Plugin manager: makes a plugin come from another marketplace – installs or enables it there, then disables the source ' +
+        `active so far (it stays installed). For a plugin several marketplaces offer, when ${T_STATUS} shows the other one is ` +
+        `newer or the user asks. The target marketplace must be approved. In effect after ${T_RELOAD}.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          plugin: { type: 'string', description: 'The plugin\'s bare name.' },
+          marketplace: { type: 'string', description: 'The marketplace it shall come from.' },
+        },
+        required: ['plugin', 'marketplace'],
+        additionalProperties: false,
+      },
+    })
+    await $.tool.register({
+      name: 'reload',
+      description:
+        'Plugin manager: schedules /reload-plugins for the END of your current turn, so updated, installed or switched plugins ' +
+        'take effect in this session. Afterwards you automatically get a message with what is loaded now and your resumePrompt, ' +
+        'and carry on. Finish your answer promptly after calling this. Main agent only.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          resumePrompt: { type: 'string', description: 'What to continue with after the reload; your conversation stays as it is, so the next step is enough.' },
+        },
+        additionalProperties: false,
+      },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'note',
+      description:
+        'Plugin manager: reads or sets the note on a marketplace – what the user wants kept in mind for it, e.g. "keep every ' +
+        `plugin from here installed and current". Notes are instructions for you; they show in ${T_STATUS}. Without "text" it ` +
+        'reads the note; with "text" it replaces it ("" removes it) – only when the user asks you to or agrees. The user is told when you change one.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          marketplace: { type: 'string', description: 'The marketplace\'s name.' },
+          text: { type: 'string', description: 'The new note; "" removes it. Leave out to read it.' },
+        },
+        required: ['marketplace'],
+        additionalProperties: false,
+      },
+    })
+    await safe(() =>
+      $.command.register({
+        name: COMMAND,
+        description: 'Plugins and marketplaces: status · refresh · update [all|<marketplace>|<plugin>] · allow|block <marketplace> · note <marketplace> [text|-] · where',
+        argumentHint: '[status|refresh|update|allow|block|note|where] …',
+      }),
+    )
+    await ensurePrefs($)
+    userLang = await resolveLang($)
+
+    // What this process has loaded, for where the engine's markers cannot be read: taken at
+    // its start and after a reload, kept over a reload of this module alone.
+    const kept = await keptLoaded($)
+    if (!kept || kept.reloading) await takeSnapshot($)
+
+    // A reload this module scheduled before it was itself reloaded.
+    const job = (await safe(() => $.state.get(RELOAD)))?.value
+    if (job && job.session === (await sessionId($)) && (await now($)) - job.at < RELOAD_KEPT_MS) {
+      if (job.stage === 'scheduled') pending = job
+      else $.clock.after(RELOAD_GRACE_MS, () => void safe(() => deliver($, job, { said: '', failed: null, before: null })))
+    }
+    return next(e)
+  })
+
+  on('prompt.compose', async ($, e, next) => {
+    const r = await next(e)
+    return { sections: [...r.sections, { id: 'plugin-manager:info', text: BRIEFING, scope: 'session' as const }] }
+  }).catch(($, e, next) => next(e))
+
+  // ---------------------------------------------------------------- Turns
+
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) busy = true
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const r = await next(e)
+    if (e.agentId) return r // a subagent's run does not end a turn of the main agent
+    busy = false
+    if (pending?.stage === 'scheduled') {
+      if (e.isAborted) {
+        // Interrupted: the person is stepping in, so nothing fires on its own.
+        toast($, msg(userLang, 'toastReloadDropped'))
+        pending = null
+        await saveReload($, null)
+      } else {
+        $.clock.after(RELOAD_DELAY_MS, () => void safe(() => runReload($)))
+      }
+    }
+    return r
+  })
+
+  // Any /reload-plugins – this plugin's or the person's – loads what is installed now.
+  on('command.run', { command: RELOAD_COMMAND }, async ($, e, next) => {
+    const kept = await keptLoaded($)
+    if (kept) await safe(() => $.state.set(LOADED, { ...kept, reloading: true }))
+    const r = await next(e)
+    await takeSnapshot($)
+    lastCheckAt = Number.NEGATIVE_INFINITY
+    return r
+  }).catch(($, e, next) => next(e))
+
+  // ---------------------------------------------------------------- The model's tools
+
+  on('tool.call', { tool: T_STATUS }, async ($, e) => {
+    const refresh = (e as unknown as { refresh?: unknown }).refresh === true
+    const lines: string[] = []
+    if (refresh) {
+      const first = await gather($)
+      const open = first.markets.filter(m => m.allowed).map(m => m.name)
+      lines.push(...(await serial(() => refreshMarkets($, open, 'en'))))
+      const closed = first.markets.filter(m => !m.allowed).map(m => m.name)
+      if (closed.length) lines.push(`Not fetched (not approved): ${closed.join(', ')}`)
+    }
+    const report = await gather($)
+    noteHinted(report)
+    lastMtimes = await mtimes($)
+    const text = render(report, 'en', true, await otherSources($, report))
+    return { result: lines.length ? `${lines.join('\n')}\n\n${text}` : text }
+  }).catch(($, e, next) => (next.called ? next(e) : { deny: 'Plugin manager: could not read the plugins.' }))
+
+  on('tool.call', { tool: T_UPDATE }, async ($, e) => {
+    if (!allowModelChanges) return { deny: CHANGES_OFF }
+    const input = e as unknown as { plugin?: unknown; marketplace?: unknown; all?: unknown }
+    const plugin = typeof input.plugin === 'string' ? input.plugin.trim() : ''
+    const market = typeof input.marketplace === 'string' ? input.marketplace.trim() : ''
+    const given = [plugin !== '', market !== '', input.all === true].filter(Boolean).length
+    if (given !== 1) return { deny: 'Plugin manager: name exactly one of "plugin", "marketplace" or "all": true.' }
+    const r = await gather($)
+    let target: Target
+    if (plugin) {
+      const id = splitId(plugin)
+      if (!id) return { deny: `Plugin manager: "${plugin}" is not a plugin name (letters, digits, . _ - only; name@marketplace).` }
+      const rows = r.rows.filter(x => x.name === id.name && (id.market === null || x.market === id.market))
+      if (rows.length === 0) return { deny: `Plugin manager: ${plugin} is not installed (${T_INSTALL} installs a plugin).` }
+      if (rows.length > 1) return { deny: `Plugin manager: ${id.name} is installed from ${rows.map(x => x.market).join(', ')} – name one: ${id.name}@<marketplace>.` }
+      if (!rows[0]!.allowed) return { deny: HOW_TO_APPROVE(rows[0]!.market) }
+      target = { kind: 'plugins', ids: [rows[0]!.id] }
+    } else if (market) {
+      const m = r.markets.find(x => x.name === market)
+      if (!m) return { deny: `Plugin manager: no marketplace "${market}" (known: ${marketNames(r) ?? 'none'}).` }
+      if (!m.allowed) return { deny: HOW_TO_APPROVE(m.name) }
+      target = { kind: 'market', name: m.name }
+    } else target = { kind: 'all' }
+    const done = await serial(() => updatePlugins($, target, 'model', 'en'))
+    noteHinted(done.report)
+    if (done.changed.length) toast($, msg(userLang, 'toastUpdated')(done.changed.join(', ')))
+    return { result: done.lines.join('\n') }
+  }).catch(($, e, next) => (next.called ? next(e) : { deny: 'Plugin manager: the update did not run.' }))
+
+  on('tool.call', { tool: T_INSTALL }, async ($, e) => {
+    if (!allowModelChanges) return { deny: CHANGES_OFF }
+    const input = e as unknown as { plugin?: unknown; scope?: unknown }
+    const scope = typeof input.scope === 'string' && ['user', 'project', 'local'].includes(input.scope) ? input.scope : 'user'
+    return serial(() => installPlugin($, typeof input.plugin === 'string' ? input.plugin.trim() : '', scope))
+  }).catch(($, e, next) => (next.called ? next(e) : { deny: 'Plugin manager: the install did not run.' }))
+
+  on('tool.call', { tool: T_SWITCH }, async ($, e) => {
+    if (!allowModelChanges) return { deny: CHANGES_OFF }
+    const input = e as unknown as { plugin?: unknown; marketplace?: unknown }
+    return serial(() =>
+      switchSource($, typeof input.plugin === 'string' ? input.plugin.trim() : '', typeof input.marketplace === 'string' ? input.marketplace.trim() : ''),
+    )
+  }).catch(($, e, next) => (next.called ? next(e) : { deny: 'Plugin manager: the switch did not run.' }))
+
+  on('tool.call', { tool: T_RELOAD }, async ($, e) => {
+    if (e.agentId) return { deny: 'Plugin manager: only the main agent reloads the plugins – tell it what is pending instead.' }
+    const input = e as unknown as { resumePrompt?: unknown }
+    const given = typeof input.resumePrompt === 'string' ? input.resumePrompt.trim() : ''
+    pending = {
+      session: await sessionId($),
+      resumePrompt: given || 'Carry on with your task where you left off, now with the reloaded plugins.',
+      at: await now($),
+      stage: 'scheduled',
+    }
+    await saveReload($, pending)
+    return {
+      result:
+        `Scheduled: /${RELOAD_COMMAND} runs once this turn has ended. Afterwards you automatically get a message with what is ` +
+        'loaded and your resume prompt. Finish your answer now.',
+    }
+  }).catch(() => ({ deny: 'Plugin manager: could not schedule the reload.' }))
+
+  on('tool.call', { tool: T_NOTE }, async ($, e) => {
+    const input = e as unknown as { marketplace?: unknown; text?: unknown }
+    const name = typeof input.marketplace === 'string' ? input.marketplace.trim() : ''
+    const r = await gather($)
+    const m = r.markets.find(x => x.name === name)
+    if (!m) return { deny: `Plugin manager: no marketplace "${name}" (known: ${marketNames(r) ?? 'none'}).` }
+    if (typeof input.text !== 'string') return { result: noteForModel(m.pref) ? `${m.name} – ${noteForModel(m.pref)}` : `${m.name} has no note.` }
+    const note = await setNote($, m.name, input.text, 'model')
+    toast($, msg(userLang, 'toastNoteByModel')(m.name, note))
+    return { result: note ? `Note on ${m.name} set: ${note}` : `Note on ${m.name} removed.` }
+  }).catch(($, e, next) => (next.called ? next(e) : { deny: 'Plugin manager: could not read or set the note.' }))
+
+  // ---------------------------------------------------------------- Hints while working
+
+  // One line on a tool result of the main loop, at most every hint interval.
+  on('tool.call', async ($, e, next) => {
+    const r = await next(e)
+    if (e.agentId || r.deny !== undefined || String(e.tool).startsWith(PREFIX)) return r
+    const hint = await safe(() => dueHint($, 'tool'))
+    return hint ? { ...r, context: [...(r.context ?? []), hint] } : r
+  }).catch(($, e, next) => next(e))
+
+  // A short block on the person's prompt: the first one of the session, then as above.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.origin?.kind === 'plugin') return next(e) // a plugin's own prompt (a resume prompt, a wake-up)
+    const hint = await safe(() => dueHint($, 'prompt'))
+    return hint ? next({ ...e, context: [...(e.context ?? []), hint] }) : next(e)
+  }).catch(($, e, next) => next(e))
+
+  // ---------------------------------------------------------------- /plugin-manager
+
+  on('command.run', { command: COMMAND }, async ($, e) => {
+    const [verb = 'status', ...rest] = e.args.trim().split(/\s+/).filter(Boolean)
+    const tail = rest.join(' ')
+    const lang = userLang
+    const t = <K extends Parameters<typeof msg>[1]>(key: K) => msg(lang, key)
+    try {
+      switch (verb.toLowerCase()) {
+        case 'status':
+        case 'list':
+        case 'ls': {
+          const r = await gather($)
+          return { text: render(r, lang, false, await otherSources($, r)) }
+        }
+        case 'refresh':
+        case 'fetch': {
+          const first = await gather($)
+          const lines = await serial(() => refreshMarkets($, first.markets.filter(m => m.allowed).map(m => m.name), lang))
+          const r = await gather($)
+          return { text: [...lines, ...(lines.length ? [''] : []), render(r, lang, false, await otherSources($, r))].join('\n') }
+        }
+        case 'update':
+        case 'upgrade': {
+          const r = await gather($)
+          let target: Target
+          if (!tail || tail.toLowerCase() === 'all') target = { kind: 'all' }
+          else if (r.markets.some(m => m.name === tail)) target = { kind: 'market', name: tail }
+          else {
+            const id = splitId(tail)
+            if (!id) return { text: t('badName')(tail) }
+            const rows = r.rows.filter(x => x.name === id.name && (id.market === null || x.market === id.market))
+            if (rows.length === 0) return { text: t('noPlugin')(tail) }
+            target = { kind: 'plugins', ids: rows.map(x => x.id) }
+          }
+          const done = await serial(() => updatePlugins($, target, 'user', lang))
+          const forModel = done.changed.length
+            ? [`The user updated plugins with /${COMMAND} update: ${done.changed.join(', ')}. They are in effect in this session after a reload (${T_RELOAD}, or the user's /${RELOAD_COMMAND}).`]
+            : undefined
+          return { text: done.lines.join('\n'), ...(forModel ? { context: forModel } : {}) }
+        }
+        case 'allow':
+        case 'block': {
+          const r = await gather($)
+          if (!tail) return { text: t('nameMarket')(marketNames(r)) }
+          const m = r.markets.find(x => x.name === tail)
+          if (!m) return { text: t('noMarket')(tail, marketNames(r)) }
+          const allow = verb.toLowerCase() === 'allow'
+          await savePref($, m.name, p => {
+            p.allow = allow
+          })
+          lastCheckAt = Number.NEGATIVE_INFINITY
+          const forModel = allow
+            ? `the marketplace ${m.name} is approved now: you may install, update and switch plugins from it`
+            : `the marketplace ${m.name} is NOT approved any more: do not install, update or switch from it`
+          return { text: t(allow ? 'nowAllowed' : 'nowBlocked')(m.name), context: [`The user changed this with /${COMMAND} ${verb.toLowerCase()}: ${forModel}.`] }
+        }
+        case 'note':
+        case 'notes': {
+          const [who = '', ...noteParts] = rest
+          const r = await gather($)
+          if (!who) return { text: t('nameMarket')(marketNames(r)) }
+          const m = r.markets.find(x => x.name === who)
+          if (!m) return { text: t('noMarket')(who, marketNames(r)) }
+          // No text reads the note; a lone - (or "clear") removes it.
+          const said = noteParts.join(' ').trim()
+          if (!said) return { text: m.pref.note ? t('noteSet')(m.name, m.pref.note) : t('noteNone')(m.name) }
+          const note = await setNote($, m.name, /^(-|clear|remove|none)$/i.test(said) ? '' : said, 'user')
+          lastCheckAt = Number.NEGATIVE_INFINITY
+          const forModel = note ? `the note on the marketplace ${m.name} is now: ${note}` : `the note on the marketplace ${m.name} was removed`
+          return { text: note ? t('noteSet')(m.name, note) : t('noteRemoved')(m.name), context: [`The user changed this with /${COMMAND} note: ${forModel}. ${NOTES_RULE}`] }
+        }
+        case 'where':
+        case 'doctor':
+          return { text: await whereReport($, lang) }
+        default:
+          return { text: t('usage') }
+      }
+    } catch (err) {
+      return { text: t('failed')(errorText(err)) }
+    }
+  })
+}
