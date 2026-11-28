@@ -20,9 +20,37 @@ export type KeptLoaded = {
   plugins: Record<string, string>
 }
 
+// One plugin on a marketplace's page of the pane. tone: ok current · behind its marketplace ·
+// reload: installed but not loaded so · off: disabled or gone · missing: not installed.
+export type PanePlugin = { id: string; name: string; text: string; tone: 'ok' | 'behind' | 'reload' | 'off' | 'missing' }
+
+// One marketplace as the pane draws it.
+export type PaneMarket = {
+  name: string
+  source: string
+  // "updated 3 h ago"
+  updated: string
+  stale: boolean
+  allowed: boolean
+  // A model added it; the person has not decided yet.
+  awaiting: boolean
+  note: string
+  noteByModel: boolean
+  // Plugins it offers, and how many of them are installed from it.
+  total: number
+  installed: number
+  behind: number
+  reload: number
+  missing: string[]
+  plugins: PanePlugin[]
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'plugin-manager': {
+      pane: Shaped<PaneMarket[]>
+      // The marketplace whose page the pane shows; '' the list.
+      view: Shaped<string>
       reload: KeptReload | null
       loaded: KeptLoaded | null
     }

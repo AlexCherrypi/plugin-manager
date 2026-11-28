@@ -1,7 +1,7 @@
 {
   "name": "plugin-manager",
-  "version": "0.1.0",
-  "description": "Lets Claude check on its own whether your marketplaces and plugins are up to date – which version is installed, which the marketplace has, which this session has loaded – update them, install new ones, switch a plugin to another marketplace and reload the plugins at the end of its turn. Only in marketplaces you approve (Anthropic's is not, by default), following the note you leave per marketplace.",
+  "version": "0.2.0",
+  "description": "Lets Claude check on its own whether your marketplaces and plugins are up to date – which version is installed, which the marketplace has, which this session has loaded – update them, install new ones, add a marketplace, switch a plugin to another marketplace and reload the plugins at the end of its turn. Only in marketplaces you approve (Anthropic's is not, by default), following the note you leave per marketplace. /plugin-manager opens a pane with it all.",
   "author": {
     "name": "AlexCherrypi"
   },
@@ -11,6 +11,12 @@
       "type": "boolean",
       "title": "Let the model update, install and switch plugins",
       "description": "The model may update and install plugins and switch a plugin's source on its own, in the marketplaces you approved. Off: it can only look and reload. Your own /plugin-manager update is never held back.",
+      "default": true
+    },
+    "modelAddsMarketplaces": {
+      "type": "boolean",
+      "title": "Let the model add marketplaces",
+      "description": "The model may add a marketplace (owner/repo on GitHub or an https URL) when you ask for it. One it added is not approved until you approve it with /plugin-manager allow <marketplace>, so nothing is installed from it before. Off: only you add marketplaces (/plugin-manager add <source>).",
       "default": true
     },
     "defaultBlocked": {
