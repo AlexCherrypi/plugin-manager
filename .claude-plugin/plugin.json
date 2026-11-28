@@ -1,0 +1,52 @@
+{
+  "name": "plugin-manager",
+  "version": "0.1.0",
+  "description": "Lets Claude check on its own whether your marketplaces and plugins are up to date – which version is installed, which the marketplace has, which this session has loaded – update them, install new ones, switch a plugin to another marketplace and reload the plugins at the end of its turn. Only in marketplaces you approve (Anthropic's is not, by default), following the note you leave per marketplace.",
+  "author": {
+    "name": "AlexCherrypi"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "allowModelChanges": {
+      "type": "boolean",
+      "title": "Let the model update, install and switch plugins",
+      "description": "The model may update and install plugins and switch a plugin's source on its own, in the marketplaces you approved. Off: it can only look and reload. Your own /plugin-manager update is never held back.",
+      "default": true
+    },
+    "defaultBlocked": {
+      "type": "string",
+      "title": "Marketplaces not approved by default",
+      "description": "Comma-separated marketplace names or repositories (a * at the end matches the rest, e.g. anthropics/*). The model does not install, update or switch from these until you run /plugin-manager allow <marketplace>. Every other marketplace is approved until you block it.",
+      "default": "claude-plugins-official, anthropics/*"
+    },
+    "staleDays": {
+      "type": "number",
+      "title": "A marketplace is stale after (days)",
+      "description": "The model is told when an approved marketplace was last updated longer ago than this.",
+      "default": 1
+    },
+    "hintIntervalMinutes": {
+      "type": "number",
+      "title": "Minimum time between two hints (minutes)",
+      "description": "How often the plugin looks (local files only, no network) and tells the model what is pending: a stale marketplace, a plugin behind its marketplace, a newer version installed than loaded, a plugin not installed from a marketplace with a note. Nothing pending, no hint. 0 = no hints.",
+      "default": 60
+    },
+    "language": {
+      "type": "string",
+      "title": "Language",
+      "description": "The language of /plugin-manager and the toasts. auto = Claude Code's language setting, else the system's (LANG), else English. What the model reads stays English.",
+      "default": "auto",
+      "options": [
+        "auto",
+        "en",
+        "de"
+      ]
+    },
+    "claudePath": {
+      "type": "string",
+      "title": "Claude Code executable (advanced)",
+      "description": "The program run for `claude plugin …`. Empty = the one this session runs (CLAUDE_CODE_EXECPATH), else `claude` on the PATH.",
+      "default": ""
+    }
+  }
+}

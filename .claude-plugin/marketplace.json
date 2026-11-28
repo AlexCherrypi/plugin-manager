@@ -1,0 +1,6 @@
+{
+  "name": "plugin-manager",
+  "description": "Plugin manager for Claude Code: Claude looks after marketplaces and plugins on its own",
+  "owner": { "name": "AlexCherrypi" },
+  "plugins": [{ "name": "plugin-manager", "source": "./" }]
+}

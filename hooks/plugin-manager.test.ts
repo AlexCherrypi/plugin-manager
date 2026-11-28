@@ -1,0 +1,708 @@
+import { describe, expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+const NOW = Date.parse('2026-11-28T09:00:00.000Z')
+const MINUTE = 60_000
+const HOUR = 60 * MINUTE
+const DAY = 24 * HOUR
+const PLUGINS = '/home/u/.claude/plugins'
+const KNOWN = `${PLUGINS}/known_marketplaces.json`
+const INSTALLED = `${PLUGINS}/installed_plugins.json`
+const PID = '4242'
+
+const SHA = {
+  ctm16: '968aeeed17cb54d08a04b14068effd50f276b272',
+  ctm14: '24eab3867c0fd1a15c84f4bb8965e4484ce13ef1',
+  barsOld: 'bb301876b1d537ac69bd9a2c6e59a10cee4b7491',
+  barsNew: '17ddf11e1ca842f61d0bd8460a3c232d419ac832',
+  market: '1d7b817548ec6538f76761e6eb67f220581ad27d',
+}
+
+type WorldOpts = {
+  env?: Record<string, string>
+  store?: Record<string, unknown>
+  // No in-use markers in the cache (another build, another system).
+  noMarkers?: boolean
+  // Every plugin is installed as its marketplace has it, and loaded so.
+  allCurrent?: boolean
+}
+
+// The machine beneath the plugin: Claude Code's plugin files, its settings, the `claude
+// plugin` CLI (which changes those files as the real one does) and /reload-plugins.
+function world(on: On, opts: WorldOpts = {}) {
+  const files = new Map<string, string>()
+  const mtimes = new Map<string, number>()
+  let tick = 1
+  const put = (path: string, value: unknown) => {
+    files.set(path, typeof value === 'string' ? value : JSON.stringify(value))
+    mtimes.set(path, tick++)
+  }
+  const get = (path: string) => JSON.parse(files.get(path) as string)
+  const loc = (market: string) => `${PLUGINS}/marketplaces/${market}`
+  const cache = (market: string, plugin: string, version: string) => `${PLUGINS}/cache/${market}/${plugin}/${version}`
+  const iso = (ms: number) => new Date(ms).toISOString()
+
+  put(KNOWN, {
+    wemotion: { source: { source: 'github', repo: 'wemotion-gmbh/claude-plugins' }, installLocation: loc('wemotion'), lastUpdated: iso(NOW - HOUR), autoUpdate: true },
+    alexcherrypi: { source: { source: 'github', repo: 'AlexCherrypi/alexcherrypi-plugins' }, installLocation: loc('alexcherrypi'), lastUpdated: iso(NOW - 2 * HOUR) },
+    'claude-plugins-official': {
+      source: { source: 'github', repo: 'anthropics/claude-plugins-official' },
+      installLocation: loc('claude-plugins-official'),
+      lastUpdated: iso(NOW - 3 * DAY),
+    },
+  })
+  put(`${loc('wemotion')}/.claude-plugin/marketplace.json`, {
+    name: 'wemotion',
+    plugins: [
+      { name: 'ctm', source: { source: 'github', repo: 'AlexCherrypi/ctm', sha: SHA.ctm16 } },
+      { name: 'limit-bars', source: { source: 'github', repo: 'AlexCherrypi/limit-bars', sha: opts.allCurrent ? SHA.barsOld : SHA.barsNew } },
+      { name: 'team-cockpit', source: './plugins/team-cockpit' },
+      { name: 'new-tool', source: './plugins/new-tool' },
+    ],
+  })
+  put(`${loc('wemotion')}/plugins/team-cockpit/.claude-plugin/plugin.json`, { name: 'team-cockpit', version: '1.13.0' })
+  put(`${loc('wemotion')}/plugins/new-tool/.claude-plugin/plugin.json`, { name: 'new-tool', version: '0.1.0' })
+  put(`${loc('alexcherrypi')}/.claude-plugin/marketplace.json`, {
+    name: 'alexcherrypi',
+    plugins: [{ name: 'ctm', source: { source: 'github', repo: 'AlexCherrypi/ctm', sha: SHA.ctm14 } }],
+  })
+  put(`${loc('claude-plugins-official')}/.claude-plugin/marketplace.json`, {
+    name: 'claude-plugins-official',
+    plugins: [
+      { name: 'frontend-design', source: './plugins/frontend-design', version: opts.allCurrent ? '1.1.1' : '1.2.0' },
+      { name: 'swift-lsp', source: './plugins/swift-lsp', version: '1.0.0' },
+    ],
+  })
+  const entry = (market: string, plugin: string, version: string, gitCommitSha: string) => ({
+    scope: 'user',
+    installPath: cache(market, plugin, version),
+    version,
+    installedAt: iso(NOW - 30 * DAY),
+    lastUpdated: iso(NOW - HOUR),
+    gitCommitSha,
+  })
+  put(INSTALLED, {
+    version: 2,
+    plugins: {
+      'ctm@wemotion': [entry('wemotion', 'ctm', '0.16.0', SHA.ctm16)],
+      'limit-bars@wemotion': [entry('wemotion', 'limit-bars', '0.5.0', SHA.barsOld)],
+      'team-cockpit@wemotion': [entry('wemotion', 'team-cockpit', '1.13.0', SHA.market)],
+      'frontend-design@claude-plugins-official': [entry('claude-plugins-official', 'frontend-design', '1.1.1', 'f8c5e7a1dcb71b10cb74586224b5401f3de5db28')],
+    },
+  })
+  const seen = {
+    files,
+    put,
+    get,
+    cache,
+    loc,
+    enabled: {
+      'ctm@wemotion': true,
+      'limit-bars@wemotion': true,
+      'team-cockpit@wemotion': true,
+      'frontend-design@claude-plugins-official': true,
+    } as Record<string, boolean>,
+    // commit -> the version that commit's plugin.json names
+    versions: { [SHA.barsNew]: '0.6.0', [SHA.ctm14]: '0.14.0', [SHA.ctm16]: '0.16.0' } as Record<string, string>,
+    // What `claude plugin list --json` answers.
+    list: [] as unknown[],
+    // verb -> what the CLI says as it fails
+    fail: new Map<string, string>(),
+    commands: [] as string[][],
+    slash: [] as string[],
+    prompts: [] as string[],
+    toasts: [] as string[],
+    reloadSays: 'Reloaded: 4 plugins · 0 errors',
+    // The engine does not reload: it says this instead, or ('reject') refuses the command.
+    reloadFails: null as string | null,
+  }
+  // The engine's markers: this process loaded these version folders. ctm was updated by
+  // another session since: 0.14.0 is loaded, 0.16.0 installed.
+  const mark = (market: string, plugin: string, version: string) => put(`${cache(market, plugin, version)}/.in_use/${PID}`, { pid: Number(PID), procStart: 'x' })
+  if (!opts.noMarkers) {
+    mark('wemotion', 'ctm', opts.allCurrent ? '0.16.0' : '0.14.0')
+    mark('wemotion', 'limit-bars', '0.5.0')
+    mark('wemotion', 'team-cockpit', '1.13.0')
+    mark('claude-plugins-official', 'frontend-design', '1.1.1')
+  }
+
+  mock.env(on, { HOME: '/home/u', CLAUDE_PID: PID, LANG: 'en_US.UTF-8', ...opts.env })
+  mock.store(on, opts.store)
+  const clock = mock.clock(on, { now: NOW })
+  const missing = (path: string) => Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' })
+  const isDir = (path: string) => [...files.keys()].some(k => k.startsWith(`${path}/`))
+  on('fs.read', (_$, e) => {
+    const text = files.get(e.path)
+    if (text === undefined) throw missing(e.path)
+    return { value: text } as never
+  })
+  on('fs.stat', (_$, e) => {
+    if (files.has(e.path)) return { value: { kind: 'file', size: 1, mtimeMs: mtimes.get(e.path) ?? 0, isLink: false } } as never
+    if (isDir(e.path)) return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false } } as never
+    throw missing(e.path)
+  })
+  on('fs.list', (_$, e) => {
+    const names = new Set([...files.keys()].filter(k => k.startsWith(`${e.path}/`)).map(k => k.slice(String(e.path).length + 1).split('/')[0]!))
+    return { value: [...names].map(name => ({ name, kind: isDir(`${e.path}/${name}`) ? 'dir' : 'file', size: 1, mtimeMs: 1, isLink: false })) } as never
+  })
+  on('settings.read', () => ({ value: { enabledPlugins: { ...seen.enabled } } }) as never)
+  on('session.id', () => ({ value: 'sess-1' }) as never)
+
+  // `claude plugin …`, changing the files as the real CLI does.
+  on('process.run', (_$, e) => {
+    seen.commands.push([...e.argv])
+    const done = (exitCode: number, stdout = '', stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } }) as never
+    const [, , verb = '', a = '', b = ''] = e.argv
+    const failure = seen.fail.get(verb)
+    if (failure !== undefined) return done(1, '', failure)
+    if (verb === 'list') return done(0, JSON.stringify(seen.list))
+    if (verb === 'marketplace' && a === 'update') {
+      const known = get(KNOWN)
+      known[b].lastUpdated = iso(clock.now())
+      put(KNOWN, known)
+      return done(0, `Successfully updated marketplace: ${b}`)
+    }
+    const at = a.lastIndexOf('@')
+    const plugin = a.slice(0, at)
+    const market = a.slice(at + 1)
+    if (verb === 'update' || verb === 'install') {
+      const offered = get(`${loc(market)}/.claude-plugin/marketplace.json`).plugins.find((p: { name: string }) => p.name === plugin)
+      if (!offered) return done(1, '', `Plugin "${plugin}" not found in marketplace "${market}"`)
+      const sha = typeof offered.source === 'string' ? SHA.market : offered.source.sha
+      const version = offered.version ?? seen.versions[sha] ?? get(`${loc(market)}/${String(offered.source).replace('./', '')}/.claude-plugin/plugin.json`).version
+      const installed = get(INSTALLED)
+      installed.plugins[a] = [entry(market, plugin, version, sha)]
+      put(INSTALLED, installed)
+      if (verb === 'install') seen.enabled[a] = true
+      return done(0, `✔ Successfully ${verb === 'install' ? 'installed' : 'updated'} plugin: ${a}`)
+    }
+    if (verb === 'enable' || verb === 'disable') {
+      seen.enabled[a] = verb === 'enable'
+      return done(0, `✔ Successfully ${verb}d plugin: ${a}`)
+    }
+    return done(2, '', `unknown command ${verb}`)
+  })
+  // /reload-plugins: the engine loads what is installed and enabled, and marks it.
+  on('command.run', (_$, e) => {
+    seen.slash.push(e.args ? `${e.command} ${e.args}` : e.command)
+    if (e.command !== 'reload-plugins') return { text: '' }
+    if (seen.reloadFails === 'reject') throw new Error('not available')
+    if (seen.reloadFails) return { text: seen.reloadFails }
+    if (!opts.noMarkers) {
+      for (const [id, list] of Object.entries(get(INSTALLED).plugins as Record<string, { installPath: string }[]>)) {
+        if (seen.enabled[id]) put(`${list[0]!.installPath}/.in_use/${PID}`, '{}')
+      }
+    }
+    return { text: seen.reloadSays }
+  })
+  on('prompt.submit', (_$, e) => {
+    seen.prompts.push(e.text)
+    return { text: e.text, context: e.context }
+  })
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('tool.call', { tool: 'Read' }, () => ({ result: 'file content' }) as never)
+  on('ui.toast', (_$, e) => {
+    seen.toasts.push(String((e as unknown as { text: string }).text))
+    return { value: undefined } as never
+  })
+  on('tool.register', (_$, e) => ({ value: { tool: `mcp__plugin-manager__${e.name}` } }) as never)
+  on('command.register', (_$, e) => ({ value: { command: e.name } }) as never)
+  on('session.start', () => ({ cwd: '/' }) as never)
+  return { seen, clock }
+}
+
+const turn = { answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' } as never
+
+async function call($: Engine, tool: string, input: Record<string, unknown> = {}) {
+  return $.tool.call({ tool: `mcp__plugin-manager__${tool}`, ...input } as never) as Promise<{ result?: unknown; deny?: string }>
+}
+
+async function command($: Engine, args: string) {
+  return (await $.command.run({ command: 'plugin-manager', args } as never)) as { text?: string; context?: readonly string[] }
+}
+
+async function prompt($: Engine, text = 'go on'): Promise<readonly string[]> {
+  return ((await $.prompt.submit({ text } as never)) as { context?: readonly string[] }).context ?? []
+}
+
+// Only what changes something: not the read-only `plugin list`.
+function changes(seen: { commands: string[][] }): string[] {
+  return seen.commands.filter(c => c[2] !== 'list').map(c => c.slice(1).join(' '))
+}
+
+describe('status', () => {
+  test('says what is behind, what is loaded older than installed, and what several marketplaces offer', async ($, on) => {
+    world(on)
+    const text = String((await call($, 'status')).result)
+    expect(text).toContain('Plugin manager – 3 marketplaces, 4 plugins installed')
+    expect(text).toContain('▸ wemotion – github wemotion-gmbh/claude-plugins · updated 1 h 0 min ago · approved · 4 plugins, 3 installed')
+    expect(text).toContain('└ Not installed: new-tool → mcp__plugin-manager__install')
+    // Loaded older than installed: reload.
+    expect(text).toContain('• ctm@wemotion – this session has 0.14.0 loaded, 0.16.0 is installed → mcp__plugin-manager__reload')
+    // Installed commit is not the marketplace's: update.
+    expect(text).toContain(`• limit-bars@wemotion – installed 0.5.0 (bb30187), the marketplace has 17ddf11 → mcp__plugin-manager__update`)
+    // Behind in a marketplace that is not approved: the user's to do.
+    expect(text).toContain('• frontend-design@claude-plugins-official – installed 1.1.1 (f8c5e7a), the marketplace has 1.2.0 → its marketplace is not approved: tell the user')
+    expect(text).toContain('Needs attention (3)')
+    // The same plugin elsewhere: which is active, and how the other one compares.
+    expect(text).toContain('In several marketplaces (1)')
+    expect(text).toContain('• ctm – active: wemotion 0.16.0 (968aeee) · also in alexcherrypi: 24eab38 – another commit; whether newer or older is not known locally')
+    expect(text).toContain('Up to date (1): team-cockpit@wemotion 1.13.0')
+    // No line starts with a space: Claude Code would shift it.
+    expect(text.split('\n').some(l => l.startsWith(' '))).toBe(false)
+  })
+
+  test('a commit this machine had installed before is told as older or newer', async ($, on) => {
+    world(on, { store: { seen: { ctm: { [SHA.ctm14]: '0.14.0' } } } })
+    expect(String((await call($, 'status')).result)).toContain('also in alexcherrypi: 0.14.0 (24eab38) – older')
+  })
+
+  test('a newer version in another approved marketplace needs attention', async ($, on) => {
+    world(on, { store: { seen: { ctm: { [SHA.ctm14]: '0.17.0' } } } })
+    const text = String((await call($, 'status')).result)
+    expect(text).toContain('• ctm – active: wemotion 0.16.0 (968aeee) · also in alexcherrypi: 0.17.0 (24eab38) – NEWER → mcp__plugin-manager__switch_source')
+  })
+
+  test('refresh=true fetches the approved marketplaces only, and shows other sources', async ($, on) => {
+    const { seen } = world(on)
+    seen.list = [
+      { id: 'ctm@wemotion', version: '0.16.0', scope: 'user', enabled: true },
+      { id: 'ctm@synced', version: 'unknown', scope: 'synced', enabled: true, notes: ['"ctm@synced" from claude.ai not loaded — "ctm@wemotion" on this machine has the same name and takes precedence'] },
+      { id: 'cc-plugin-privacy@builtin', version: 'unknown', scope: 'user', enabled: true },
+    ]
+    const text = String((await call($, 'status', { refresh: true })).result)
+    expect(changes(seen)).toEqual(['plugin marketplace update wemotion', 'plugin marketplace update alexcherrypi'])
+    expect(text).toContain('wemotion: marketplace fetched')
+    expect(text).toContain('Not fetched (not approved): claude-plugins-official')
+    expect(text).toContain('updated 0 min ago')
+    expect(text).toContain('• ctm@synced (synced, enabled) – "ctm@synced" from claude.ai not loaded')
+    expect(text).not.toContain('builtin')
+    // Every program is run by its argument vector, through the session's own executable.
+    expect(seen.commands.every(c => c[0] === 'claude' && c[1] === 'plugin')).toBe(true)
+  })
+
+  test('nothing pending reads as such', async ($, on) => {
+    world(on, { allCurrent: true })
+    const text = String((await call($, 'status')).result)
+    expect(text).toContain('Every installed plugin is on its marketplace\'s state and loaded.')
+    expect(text).toContain('Up to date (4)')
+  })
+
+  test('without the engine\'s markers, what was installed at the last load counts as loaded', async ($, on) => {
+    const { seen } = world(on, { noMarkers: true })
+    await $.session.start({ cwd: '/' } as never)
+    expect(String((await call($, 'status')).result)).not.toContain('loaded, ')
+    await call($, 'update', { plugin: 'limit-bars' })
+    const text = String((await call($, 'status')).result)
+    expect(text).toContain('• limit-bars@wemotion – this session has 0.5.0 loaded, 0.6.0 is installed → mcp__plugin-manager__reload')
+    // The person's own /reload-plugins loads it.
+    await $.command.run({ command: 'reload-plugins', args: '' } as never)
+    expect(String((await call($, 'status')).result)).not.toContain('limit-bars@wemotion – this session')
+    void seen
+  })
+})
+
+describe('approval', () => {
+  test('Anthropic\'s marketplace is not approved by default, the others are', async ($, on) => {
+    world(on)
+    const text = String((await call($, 'status')).result)
+    expect(text).toMatch(/▸ wemotion – .* · approved · /)
+    expect(text).toMatch(/▸ alexcherrypi – .* · approved · /)
+    expect(text).toContain('STALE (more than 1 d) · NOT approved – you may not install, update or switch from it (the user approves it with /plugin-manager allow claude-plugins-official)')
+    // Nothing of it is offered for installing.
+    expect(text).not.toContain('swift-lsp')
+  })
+
+  test('the user approves and blocks; the model is told', async ($, on) => {
+    const { seen } = world(on)
+    expect((await call($, 'update', { plugin: 'frontend-design' })).deny).toContain('claude-plugins-official is not approved')
+    expect((await call($, 'install', { plugin: 'swift-lsp@claude-plugins-official' })).deny).toContain('/plugin-manager allow claude-plugins-official')
+    expect(changes(seen)).toEqual([])
+
+    const allowed = await command($, 'allow claude-plugins-official')
+    expect(allowed.text).toBe('The model may now install, update and switch plugins from claude-plugins-official.')
+    expect(allowed.context?.[0]).toContain('the marketplace claude-plugins-official is approved now')
+    expect(String((await call($, 'status')).result)).toContain('approved (set with /plugin-manager allow)')
+    expect((await call($, 'install', { plugin: 'swift-lsp@claude-plugins-official' })).deny).toBeUndefined()
+    expect(changes(seen)).toEqual(['plugin install swift-lsp@claude-plugins-official'])
+
+    const blocked = await command($, 'block wemotion')
+    expect(blocked.context?.[0]).toContain('the marketplace wemotion is NOT approved any more')
+    expect((await call($, 'update', { marketplace: 'wemotion' })).deny).toContain('wemotion is not approved')
+    expect((await call($, 'switch_source', { plugin: 'ctm', marketplace: 'wemotion' })).deny).toContain('wemotion is not approved')
+    expect(await command($, 'allow nope')).toEqual({ text: 'No marketplace "nope" (known: wemotion, alexcherrypi, claude-plugins-official).' })
+  })
+
+  test('the option names what is not approved by default', { options: { defaultBlocked: 'alexcherrypi/*' } }, async ($, on) => {
+    world(on)
+    const text = String((await call($, 'status')).result)
+    expect(text).toMatch(/▸ alexcherrypi – .* NOT approved/)
+    expect(text).toMatch(/▸ claude-plugins-official – .* · approved · /)
+  })
+
+  test('with changes by the model turned off it can only look and reload', { options: { allowModelChanges: false } }, async ($, on) => {
+    const { seen } = world(on)
+    expect((await call($, 'update', { all: true })).deny).toContain('allowModelChanges')
+    expect((await call($, 'install', { plugin: 'new-tool' })).deny).toContain('allowModelChanges')
+    expect((await call($, 'switch_source', { plugin: 'ctm', marketplace: 'alexcherrypi' })).deny).toContain('allowModelChanges')
+    expect(String((await call($, 'status')).result)).toContain('you can look and reload')
+    expect(changes(seen)).toEqual([])
+  })
+})
+
+describe('update', () => {
+  test('one plugin: fetches its marketplace, updates it, says what to do next', async ($, on) => {
+    const { seen } = world(on)
+    const text = String((await call($, 'update', { plugin: 'limit-bars@wemotion' })).result)
+    expect(changes(seen)).toEqual(['plugin marketplace update wemotion', 'plugin update limit-bars@wemotion'])
+    expect(text).toContain('wemotion: marketplace fetched')
+    expect(text).toContain('limit-bars@wemotion: 0.5.0 (bb30187) → 0.6.0 (17ddf11)')
+    expect(text).toContain('Installed, not loaded in this session yet: limit-bars@wemotion 0.6.0. Call mcp__plugin-manager__reload when you can end your turn')
+    expect(seen.toasts).toEqual(['Plugin manager: the model updated limit-bars@wemotion'])
+  })
+
+  test('all: the approved marketplaces\' plugins that are behind, the others skipped and named', async ($, on) => {
+    const { seen } = world(on)
+    const text = String((await call($, 'update', { all: true })).result)
+    expect(changes(seen)).toEqual(['plugin marketplace update wemotion', 'plugin update limit-bars@wemotion'])
+    expect(text).toContain('frontend-design: skipped – claude-plugins-official is not approved')
+    expect(text).toContain('ctm@wemotion: already current (0.16.0 (968aeee))')
+    expect(text).toContain('team-cockpit@wemotion: already current (1.13.0 (1d7b817))')
+    // ctm is current but still loaded as 0.14.0: the reload is named too.
+    expect(text).toContain('not loaded in this session yet: ctm@wemotion 0.16.0, limit-bars@wemotion 0.6.0')
+  })
+
+  test('a failure is told with what the CLI said', async ($, on) => {
+    const { seen } = world(on)
+    seen.fail.set('update', 'fatal: could not read from remote repository')
+    const text = String((await call($, 'update', { marketplace: 'wemotion' })).result)
+    expect(text).toContain('limit-bars@wemotion: FAILED – fatal: could not read from remote repository')
+    expect(seen.toasts).toEqual([])
+  })
+
+  test('names that are no names never reach the CLI', async ($, on) => {
+    const { seen } = world(on)
+    expect((await call($, 'update', { plugin: '--force@wemotion' })).deny).toContain('not a plugin name')
+    expect((await call($, 'update', { plugin: 'ctm; rm -rf ~' })).deny).toContain('not a plugin name')
+    expect((await call($, 'install', { plugin: '../x@wemotion' })).deny).toContain('not a plugin name')
+    expect((await call($, 'switch_source', { plugin: 'ctm', marketplace: '-y' })).deny).toContain('letters, digits')
+    expect((await call($, 'update', {})).deny).toContain('exactly one')
+    expect((await call($, 'update', { plugin: 'nope' })).deny).toContain('not installed')
+    expect(seen.commands).toEqual([])
+  })
+
+  test('the user\'s own update is not held back by the approval, when they name it', async ($, on) => {
+    const { seen } = world(on)
+    const all = await command($, 'update')
+    expect(all.text).toContain('frontend-design: skipped – claude-plugins-official is not approved')
+    expect(all.context?.[0]).toContain('The user updated plugins with /plugin-manager update: limit-bars@wemotion')
+    const one = await command($, 'update frontend-design')
+    expect(one.text).toContain('frontend-design@claude-plugins-official: 1.1.1 (f8c5e7a) → 1.2.0 (1d7b817)')
+    expect(changes(seen)).toContain('plugin update frontend-design@claude-plugins-official')
+  })
+})
+
+describe('install', () => {
+  test('installs from the one approved marketplace that offers it', async ($, on) => {
+    const { seen } = world(on)
+    const text = String((await call($, 'install', { plugin: 'new-tool' })).result)
+    expect(changes(seen)).toEqual(['plugin install new-tool@wemotion'])
+    expect(text).toContain('Installed new-tool@wemotion 0.1.0')
+    expect(text).toContain('call mcp__plugin-manager__reload')
+    expect(seen.toasts).toEqual(['Plugin manager: the model installed new-tool@wemotion'])
+    // Installed, enabled, never loaded: status asks for the reload.
+    expect(String((await call($, 'status')).result)).toContain('• new-tool@wemotion – 0.1.0 is installed, but not loaded in this session → mcp__plugin-manager__reload')
+  })
+
+  test('refuses what no marketplace offers, what is not approved, and a second source', async ($, on) => {
+    const { seen } = world(on)
+    expect((await call($, 'install', { plugin: 'nope' })).deny).toContain('no known marketplace offers "nope"')
+    expect((await call($, 'install', { plugin: 'swift-lsp' })).deny).toContain('claude-plugins-official is not approved')
+    expect((await call($, 'install', { plugin: 'ctm@nowhere' })).deny).toContain('Adding a marketplace is the user\'s to do')
+    expect((await call($, 'install', { plugin: 'ctm@alexcherrypi' })).deny).toContain('already active from wemotion (ctm@wemotion). mcp__plugin-manager__switch_source moves it')
+    expect(String((await call($, 'install', { plugin: 'ctm@wemotion' })).result)).toContain('already installed and enabled')
+    expect(changes(seen)).toEqual([])
+  })
+
+  test('a scope other than user is passed on', async ($, on) => {
+    const { seen } = world(on)
+    await call($, 'install', { plugin: 'new-tool@wemotion', scope: 'project' })
+    expect(changes(seen)).toEqual(['plugin install new-tool@wemotion --scope project'])
+  })
+})
+
+describe('switch_source', () => {
+  test('installs the plugin from the other marketplace, then disables the source active so far', async ($, on) => {
+    const { seen } = world(on)
+    const text = String((await call($, 'switch_source', { plugin: 'ctm', marketplace: 'alexcherrypi' })).result)
+    expect(changes(seen)).toEqual(['plugin install ctm@alexcherrypi', 'plugin disable ctm@wemotion'])
+    expect(text).toContain('ctm now comes from alexcherrypi (0.14.0 (24eab38)): installed ctm@alexcherrypi, disabled ctm@wemotion (still installed).')
+    expect(text).toContain('call mcp__plugin-manager__reload')
+    expect(seen.toasts).toEqual(['Plugin manager: the model switched ctm to alexcherrypi'])
+    const status = String((await call($, 'status')).result)
+    expect(status).toContain('• ctm – active: alexcherrypi 0.14.0 (24eab38) · also in wemotion: 0.16.0 (968aeee) – NEWER, installed, disabled')
+    // And back: both are installed now, so it is enable and disable.
+    seen.commands.length = 0
+    await call($, 'switch_source', { plugin: 'ctm', marketplace: 'wemotion' })
+    expect(changes(seen)).toEqual(['plugin enable ctm@wemotion', 'plugin disable ctm@alexcherrypi'])
+  })
+
+  test('where the new source cannot be installed, the old one stays', async ($, on) => {
+    const { seen } = world(on)
+    seen.fail.set('install', 'network unreachable')
+    const r = await call($, 'switch_source', { plugin: 'ctm', marketplace: 'alexcherrypi' })
+    expect(r.deny).toContain('installing ctm@alexcherrypi failed – network unreachable. Nothing was changed: ctm@wemotion stays active.')
+    expect(changes(seen)).toEqual(['plugin install ctm@alexcherrypi'])
+    expect(seen.enabled['ctm@wemotion']).toBe(true)
+  })
+
+  test('refuses a marketplace that does not offer it, and says when nothing is to do', async ($, on) => {
+    const { seen } = world(on)
+    expect((await call($, 'switch_source', { plugin: 'limit-bars', marketplace: 'alexcherrypi' })).deny).toContain('alexcherrypi does not offer "limit-bars"')
+    expect(String((await call($, 'switch_source', { plugin: 'ctm', marketplace: 'wemotion' })).result)).toContain('already active from wemotion alone')
+    expect(changes(seen)).toEqual([])
+  })
+})
+
+describe('notes', () => {
+  test('the user\'s note shows in the status, and the model is told at once', async ($, on) => {
+    world(on)
+    const r = await command($, 'note wemotion keep every plugin from here installed and current')
+    expect(r.text).toBe('Note on wemotion: keep every plugin from here installed and current')
+    expect(r.context?.[0]).toContain('the note on the marketplace wemotion is now: keep every plugin from here installed and current')
+    expect(r.context?.[0]).toContain('follow it')
+    expect(String((await call($, 'status')).result)).toContain('└ Note (by the user): keep every plugin from here installed and current')
+    expect(String((await call($, 'note', { marketplace: 'wemotion' })).result)).toBe('wemotion – Note (by the user): keep every plugin from here installed and current')
+    expect((await command($, 'note wemotion')).text).toBe('Note on wemotion: keep every plugin from here installed and current')
+    expect((await command($, 'note wemotion -')).text).toBe('Note on wemotion removed.')
+    expect((await command($, 'note wemotion')).text).toContain('wemotion has no note.')
+    expect(String((await call($, 'note', { marketplace: 'wemotion' })).result)).toBe('wemotion has no note.')
+  })
+
+  test('a note the model sets is marked as its own, and the user is told', async ($, on) => {
+    const { seen } = world(on)
+    expect(String((await call($, 'note', { marketplace: 'alexcherrypi', text: 'dev builds\nask first' })).result)).toBe('Note on alexcherrypi set: dev builds · ask first')
+    expect(seen.toasts).toEqual(['Plugin manager: the model set the note on alexcherrypi: dev builds · ask first'])
+    expect(String((await call($, 'status')).result)).toContain('└ Note (by a model): dev builds · ask first')
+    expect((await command($, 'status')).text).toContain('└ Note (by a model): dev builds · ask first')
+    expect((await call($, 'note', { marketplace: 'nope', text: 'x' })).deny).toContain('no marketplace "nope"')
+  })
+
+  test('notes and approvals are kept across sessions', async ($, on) => {
+    world(on, { store: { marketplaces: { wemotion: { note: 'all installed', noteBy: 'user' }, 'claude-plugins-official': { allow: true } } } })
+    const text = String((await call($, 'status')).result)
+    expect(text).toContain('└ Note (by the user): all installed')
+    expect(text).toMatch(/▸ claude-plugins-official – .* approved \(set with \/plugin-manager allow\)/)
+  })
+})
+
+describe('hints', () => {
+  test('the first prompt carries what is pending; the same is not said again before the interval', async ($, on) => {
+    const { clock } = world(on, { store: { marketplaces: { wemotion: { note: 'keep every plugin installed', noteBy: 'user' } } } })
+    const first = await prompt($)
+    expect(first).toHaveLength(1)
+    expect(first[0]).toContain('[Plugin manager · read from local files, no network]')
+    expect(first[0]).toContain('- Reload pending – another version is installed than this session has loaded: ctm (loaded 0.14.0, installed 0.16.0). mcp__plugin-manager__reload')
+    expect(first[0]).toContain('- Behind their marketplace: limit-bars@wemotion (installed 0.5.0 (bb30187), marketplace 17ddf11). mcp__plugin-manager__update')
+    expect(first[0]).toContain('- Not installed from wemotion: new-tool. Its Note (by the user): keep every plugin installed')
+    // The marketplace that is not approved is the user's: neither its age nor its plugin is hinted.
+    expect(first[0]).not.toContain('claude-plugins-official')
+    expect(first[0]).not.toContain('frontend-design')
+
+    await clock.advance(10 * MINUTE)
+    expect(await prompt($)).toHaveLength(0)
+    expect(((await $.tool.call({ tool: 'Read', file_path: 'x' } as never)) as { context?: unknown }).context).toBeUndefined()
+
+    // After the interval: one line on a tool result, and that is it again.
+    await clock.advance(51 * MINUTE)
+    const r = (await $.tool.call({ tool: 'Read', file_path: 'x' } as never)) as { context?: string[] }
+    expect(r.context).toHaveLength(1)
+    expect(r.context![0]).toMatch(/^\[Plugin manager\] reload pending: ctm \(loaded 0\.14\.0, installed 0\.16\.0\) · behind their marketplace: limit-bars@wemotion · not installed: new-tool \(wemotion, see its note\) – /)
+    expect(r.context![0]).not.toContain('\n')
+    expect(((await $.tool.call({ tool: 'Read', file_path: 'x' } as never)) as { context?: unknown }).context).toBeUndefined()
+    expect(await prompt($)).toHaveLength(0)
+  })
+
+  test('nothing pending, no hint', async ($, on) => {
+    const { clock } = world(on, { allCurrent: true })
+    expect(await prompt($)).toHaveLength(0)
+    await clock.advance(2 * HOUR)
+    expect(((await $.tool.call({ tool: 'Read', file_path: 'x' } as never)) as { context?: unknown }).context).toBeUndefined()
+  })
+
+  test('a marketplace not updated for longer than the option says is named', { options: { staleDays: 0.05 } }, async ($, on) => {
+    world(on, { allCurrent: true })
+    const first = await prompt($)
+    expect(first[0]).toContain('- Marketplaces not updated for more than 0.05 d: alexcherrypi (2 h 0 min). mcp__plugin-manager__status with refresh=true fetches them.')
+    expect(first[0]).not.toContain('wemotion (')
+  })
+
+  test('an update made elsewhere is noticed at the next prompt, not an interval later', async ($, on) => {
+    const { seen, clock } = world(on, { allCurrent: true })
+    expect(await prompt($)).toHaveLength(0)
+    await clock.advance(5 * MINUTE)
+    // Another session updates limit-bars: installed_plugins.json changes.
+    const installed = seen.get(INSTALLED)
+    installed.plugins['limit-bars@wemotion'][0].installPath = seen.cache('wemotion', 'limit-bars', '0.6.0')
+    installed.plugins['limit-bars@wemotion'][0].version = '0.6.0'
+    seen.put(INSTALLED, installed)
+    const hint = await prompt($)
+    expect(hint[0]).toContain('limit-bars (loaded 0.5.0, installed 0.6.0)')
+  })
+
+  test('subagents, the plugin\'s own tools and its own prompts get none; 0 turns them off', async ($, on) => {
+    world(on)
+    expect(((await $.tool.call({ tool: 'Read', file_path: 'x', agentId: 'a1' } as never)) as { context?: unknown }).context).toBeUndefined()
+    expect(((await $.prompt.submit({ text: 'resume', origin: { kind: 'plugin', name: 'ctm' } } as never)) as { context?: unknown }).context).toBeUndefined()
+    // The status the model read is the hint: the next prompt does not repeat it.
+    await call($, 'status')
+    expect(await prompt($)).toHaveLength(0)
+  })
+
+  test('hintIntervalMinutes 0 turns the hints off', { options: { hintIntervalMinutes: 0 } }, async ($, on) => {
+    world(on)
+    expect(await prompt($)).toHaveLength(0)
+  })
+})
+
+describe('reload', () => {
+  test('runs /reload-plugins after the turn and sends the resume prompt with what is loaded', async ($, on) => {
+    const { seen, clock } = world(on)
+    const r = await call($, 'reload', { resumePrompt: 'Go on with step 4.' })
+    expect(String(r.result)).toContain('/reload-plugins runs once this turn has ended')
+    expect(seen.slash).toEqual([])
+
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.slash).toEqual(['reload-plugins'])
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.prompts[0]).toContain('[Plugin manager] /reload-plugins ran as you scheduled. The engine answered: "Reloaded: 4 plugins · 0 errors"')
+    expect(seen.prompts[0]).toContain('Now loaded: ctm@wemotion 0.16.0 (was 0.14.0).')
+    expect(seen.prompts[0]).toContain('Every enabled plugin is loaded in its installed version.')
+    expect(seen.prompts[0]).toContain('--- Your resume prompt ---\nGo on with step 4.')
+    // Once: a later turn end reloads nothing.
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.slash).toEqual(['reload-plugins'])
+  })
+
+  test('a reload the engine does not do is told with its answer and what is still not loaded', async ($, on) => {
+    const { seen, clock } = world(on)
+    seen.reloadFails = "/reload-plugins isn't available over a remote connection in this session."
+    await call($, 'reload')
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.prompts[0]).toContain('The engine answered: "/reload-plugins isn\'t available over a remote connection in this session."')
+    expect(seen.prompts[0]).toContain('Still not loaded as installed: ctm (loaded 0.14.0, installed 0.16.0)')
+    expect(seen.prompts[0]).not.toContain('Every enabled plugin is loaded')
+    expect(seen.prompts[0]).toContain('Carry on with your task where you left off')
+  })
+
+  test('a reload the engine refuses is told as failed, with the resume prompt', async ($, on) => {
+    const { seen, clock } = world(on)
+    seen.reloadFails = 'reject'
+    await call($, 'reload', { resumePrompt: 'Go on.' })
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.prompts[0]).toContain('[Plugin manager] The plugin reload you scheduled failed (/reload-plugins: ')
+    expect(seen.prompts[0]).toContain('--- Your resume prompt ---\nGo on.')
+    expect(seen.toasts[0]).toContain('plugin reload failed')
+  })
+
+  test('an interrupted turn drops it; a subagent cannot schedule one', async ($, on) => {
+    const { seen, clock } = world(on)
+    expect((await call($, 'reload', { agentId: 'a1' })).deny).toContain('only the main agent')
+    await call($, 'reload', { resumePrompt: 'x' })
+    await $.turn.complete({ ...(turn as object), isAborted: true, reason: 'aborted' } as never)
+    await clock.advance(5_000)
+    expect(seen.slash).toEqual([])
+    expect(seen.prompts).toEqual([])
+    expect(seen.toasts).toEqual(['Plugin manager: scheduled plugin reload dropped (turn interrupted)'])
+  })
+
+  test('a subagent\'s turn end does not start it', async ($, on) => {
+    const { seen, clock } = world(on)
+    await call($, 'reload')
+    await $.turn.complete({ ...(turn as object), agentId: 'a1' } as never)
+    await clock.advance(5_000)
+    expect(seen.slash).toEqual([])
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.slash).toEqual(['reload-plugins'])
+  })
+
+  test('a fresh copy of the module – the reload replaced this plugin too – still sends the resume prompt, once', async ($, on) => {
+    const { seen, clock } = world(on)
+    // What the previous copy kept before /reload-plugins replaced it.
+    const cell = { value: { session: 'sess-1', resumePrompt: 'Go on with step 7.', at: NOW - 3_000, stage: 'running' } as unknown, version: 3 }
+    on('state.get', (_$, e, next) => ((e as unknown as { key: string }).key === 'reload' ? ({ value: { ...cell } } as never) : next(e)))
+    on('state.set', (_$, e, next) => {
+      const s = e as unknown as { key: string; value: unknown; options?: { ifVersion?: number } }
+      if (s.key !== 'reload') return next(e)
+      if (s.options?.ifVersion !== undefined && s.options.ifVersion !== cell.version) return { value: { isSet: false, version: cell.version } } as never
+      cell.value = s.value
+      cell.version += 1
+      return { value: { isSet: true, version: cell.version } } as never
+    })
+    await $.session.start({ cwd: '/' } as never)
+    expect(seen.prompts).toEqual([])
+    await clock.advance(6_000)
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.prompts[0]).toContain('--- Your resume prompt ---\nGo on with step 7.')
+    expect(cell.value).toBeNull()
+    // The engine raising session.start once more sends nothing again.
+    await $.session.start({ cwd: '/' } as never)
+    await clock.advance(6_000)
+    expect(seen.prompts).toHaveLength(1)
+  })
+})
+
+describe('/plugin-manager', () => {
+  test('the overview, in the person\'s language', async ($, on) => {
+    world(on, { env: { LANG: 'de_DE.UTF-8' } })
+    await $.session.start({ cwd: '/' } as never)
+    const text = String((await command($, '')).text)
+    expect(text).toContain('Plugin-Manager – 3 Marketplaces, 4 Plugins installiert')
+    expect(text).toContain('vor 1 Std. 0 Min. aktualisiert · freigegeben · 4 Plugins, 3 installiert')
+    expect(text).toContain('VERALTET (älter als 1 T.) · NICHT freigegeben')
+    expect(text).toContain('• ctm@wemotion – diese Sitzung hat 0.14.0 geladen, installiert ist 0.16.0 → /reload-plugins')
+    expect(text).toContain('• limit-bars@wemotion – installiert 0.5.0 (bb30187), der Marketplace hat 17ddf11 → /plugin-manager update limit-bars@wemotion')
+    expect(text).not.toContain('mcp__')
+    expect(String((await command($, 'help')).text)).toContain('Aufruf: /plugin-manager')
+    // What the model reads stays English.
+    expect(String((await call($, 'status')).result)).toContain('Needs attention (3)')
+  })
+
+  test('refresh fetches the approved marketplaces; where says what is read', async ($, on) => {
+    const { seen } = world(on)
+    const text = String((await command($, 'refresh')).text)
+    expect(changes(seen)).toEqual(['plugin marketplace update wemotion', 'plugin marketplace update alexcherrypi'])
+    expect(text).toContain('wemotion: marketplace fetched')
+    const where = String((await command($, 'where')).text)
+    expect(where).toContain('Claude Code\'s plugin folder: /home/u/.claude/plugins')
+    expect(where).toContain('known_marketplaces.json: read · installed_plugins.json: read')
+    expect(where).toContain('Changes run through: claude plugin …')
+    expect(where).toContain('This session\'s process: 4242')
+    expect(where).toContain('read from the engine\'s in-use markers')
+    expect(where).toContain('at most every 60 min · a marketplace is stale after 1 d')
+  })
+
+  test('the session\'s own executable runs the CLI, or the one the option names', { options: { claudePath: '/opt/claude/bin/claude' } }, async ($, on) => {
+    const { seen } = world(on, { env: { CLAUDE_CODE_EXECPATH: '/versions/2.1.332' } })
+    await call($, 'update', { plugin: 'limit-bars' })
+    expect(seen.commands.every(c => c[0] === '/opt/claude/bin/claude')).toBe(true)
+  })
+})
+
+describe('the briefing', () => {
+  test('is a section of the system prompt', async ($, on) => {
+    world(on)
+    on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude.', scope: 'shared' }] }) as never)
+    const r = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: [], tools: [], outputStyle: null, traits: [] } as never)
+    const mine = r.sections.find(s => s.id === 'plugin-manager:info')
+    expect(mine?.text).toContain('A marketplace that is NOT approved is off limits')
+    expect(mine?.text).toContain('note is the user\'s instruction')
+    expect(mine?.text).toContain('when your turn ends (never mid-turn)')
+  })
+})
