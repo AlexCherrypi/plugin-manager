@@ -26,6 +26,8 @@ type WorldOpts = {
   noMarkers?: boolean
   // Every plugin is installed as its marketplace has it, and loaded so.
   allCurrent?: boolean
+  // A surface draws the pane.
+  pane?: boolean
 }
 
 // The machine beneath the plugin: Claude Code's plugin files, its settings, the `claude
@@ -157,6 +159,15 @@ function world(on: On, opts: WorldOpts = {}) {
     const failure = seen.fail.get(verb)
     if (failure !== undefined) return done(1, '', failure)
     if (verb === 'list') return done(0, JSON.stringify(seen.list))
+    if (verb === 'marketplace' && a === 'add') {
+      const name = b.split('/').pop()!
+      const known = get(KNOWN)
+      known[name] = { source: { source: 'github', repo: b }, installLocation: loc(name), lastUpdated: iso(clock.now()) }
+      put(KNOWN, known)
+      put(`${loc(name)}/.claude-plugin/marketplace.json`, { name, plugins: [{ name: 'shiny', source: './plugins/shiny' }] })
+      put(`${loc(name)}/plugins/shiny/.claude-plugin/plugin.json`, { name: 'shiny', version: '1.0.0' })
+      return done(0, `✔ Successfully added marketplace: ${name}`)
+    }
     if (verb === 'marketplace' && a === 'update') {
       const known = get(KNOWN)
       known[b].lastUpdated = iso(clock.now())
@@ -209,6 +220,7 @@ function world(on: On, opts: WorldOpts = {}) {
   on('tool.register', (_$, e) => ({ value: { tool: `mcp__plugin-manager__${e.name}` } }) as never)
   on('command.register', (_$, e) => ({ value: { command: e.name } }) as never)
   on('session.start', () => ({ cwd: '/' }) as never)
+  if (opts.pane) on('ui.open', () => ({ value: { isPlaced: true } }) as never)
   return { seen, clock }
 }
 
@@ -692,6 +704,118 @@ describe('/plugin-manager', () => {
     const { seen } = world(on, { env: { CLAUDE_CODE_EXECPATH: '/versions/2.1.332' } })
     await call($, 'update', { plugin: 'limit-bars' })
     expect(seen.commands.every(c => c[0] === '/opt/claude/bin/claude')).toBe(true)
+  })
+})
+
+describe('adding a marketplace', () => {
+  test('one the model adds is not approved until the user approves it', async ($, on) => {
+    const { seen } = world(on, { pane: true })
+    await $.session.start({ cwd: '/' } as never)
+    expect((await call($, 'add_marketplace', { source: '--help' })).deny).toMatch(/is not a source this plugin accepts/)
+    expect((await call($, 'add_marketplace', { source: 'wemotion-gmbh/claude-plugins' })).result).toMatch(/already configured as the marketplace wemotion/)
+    expect(changes(seen)).toEqual([])
+
+    const r = await call($, 'add_marketplace', { source: 'acme/tools' })
+    expect(String(r.result)).toMatch(/Marketplace tools added \(acme\/tools\): it offers 1 plugin\. It is NOT approved for you yet/)
+    expect(changes(seen)).toEqual(['plugin marketplace add acme/tools'])
+    expect(seen.toasts.join('\n')).toContain('the model added the marketplace tools (acme/tools). Not approved yet')
+    expect((await call($, 'install', { plugin: 'shiny@tools' })).deny).toMatch(/tools is not approved/)
+    expect(String((await command($, 'status')).text)).toContain('NOT approved yet – a model added it')
+
+    expect(String((await command($, 'allow tools')).text)).toContain('may now install')
+    expect(String((await call($, 'install', { plugin: 'shiny@tools' })).result)).toContain('Installed shiny@tools')
+  })
+
+  test('the user adds one with /plugin-manager add or in the pane; it follows the default', async ($, on) => {
+    const { seen } = world(on, { pane: true })
+    await $.session.start({ cwd: '/' } as never)
+    const r = await command($, 'add https://github.com/acme/tools.git')
+    expect(r.text).toContain('Marketplace tools added')
+    expect(r.context?.[0]).toContain('The user added the marketplace tools')
+    expect(changes(seen)).toEqual(['plugin marketplace add https://github.com/acme/tools'])
+    expect(String((await call($, 'install', { plugin: 'shiny' })).result)).toContain('Installed shiny@tools')
+    expect(String((await command($, 'add acme/tools; rm -rf x')).text)).toContain('is not a source this plugin accepts')
+  })
+
+  test('the option turns it off for the model', { options: { modelAddsMarketplaces: false } }, async ($, on) => {
+    const { seen } = world(on)
+    expect((await call($, 'add_marketplace', { source: 'acme/tools' })).deny).toMatch(/turned off adding marketplaces/)
+    expect(changes(seen)).toEqual([])
+  })
+})
+
+describe('the pane: the marketplaces, then one of them', () => {
+  const PANE = {
+    plugin: 'plugin-manager',
+    component: 'Pane',
+    requestId: 'plugin-manager',
+    surface: 'terminal',
+    props: { title: 'Plugins', isFocused: true, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
+  } as const
+  type Found = { text?: string } | undefined
+
+  test('/plugin-manager opens it; a row opens the marketplace, where approval and note are changed', async ($, on) => {
+    const { seen } = world(on, { pane: true })
+    await $.session.start({ cwd: '/' } as never)
+    expect(String((await command($, '')).text)).toContain('Plugin manager opened')
+    const ui = await $.ui.mount(PANE as never)
+    const button = async (key: string) => (await ui.find({ type: 'Button', key } as never)) as Found
+
+    // The list: every marketplace with what is pending, and nothing to change yet.
+    expect((await button('market:wemotion'))?.text).toMatch(/wemotion .*3\/4 installed.*1 behind.*1 need a reload.*1 missing/)
+    expect(await ui.find({ type: 'Text', text: /not approved for the model.*stale/ } as never)).toBeTruthy()
+    expect(await button('allow:wemotion')).toBeUndefined()
+
+    // A marketplace's page: its plugins, each with its state.
+    await ui.press({ key: 'market:wemotion' } as never)
+    expect(await button('market:wemotion')).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /↑ limit-bars .*0\.5\.0 \(bb30187\) → 17ddf11/ } as never)).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /⟳ ctm .*installed, not loaded yet/ } as never)).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /\+ new-tool .*not installed/ } as never)).toBeTruthy()
+
+    // Approval is one press; the model hears of it.
+    expect((await button('allow:wemotion'))?.text).toMatch(/Model may install and update from here: yes/)
+    await ui.press({ key: 'allow:wemotion' } as never)
+    expect((await button('allow:wemotion'))?.text).toMatch(/from here: no/)
+    expect((await call($, 'update', { marketplace: 'wemotion' })).deny).toMatch(/wemotion is not approved/)
+    await ui.press({ key: 'allow:wemotion' } as never)
+
+    // The note is a field of the page.
+    await (ui as unknown as { input: (a: unknown) => Promise<unknown> }).input({ key: 'note:wemotion', text: 'keep everything installed and current' } as never)
+    expect(String((await call($, 'note', { marketplace: 'wemotion' })).result)).toContain('Note (by the user): keep everything installed and current')
+    expect(await ui.find({ type: 'Text', text: /Note \(by you\): keep everything installed and current/ } as never)).toBeTruthy()
+
+    // Nothing ran the CLI so far; the install button does, for what is missing.
+    expect(changes(seen)).toEqual([])
+    await ui.press({ key: 'install:wemotion' } as never)
+    expect(changes(seen)).toEqual(['plugin install new-tool@wemotion'])
+    expect(await button('install:wemotion')).toBeUndefined()
+
+    await ui.press({ key: 'back' } as never)
+    expect((await button('market:wemotion'))?.text).toMatch(/4\/4 installed/)
+    await ui.unmount()
+  })
+
+  test('the person updates a marketplace from its page, also one the model may not touch', async ($, on) => {
+    const { seen } = world(on, { pane: true })
+    await $.session.start({ cwd: '/' } as never)
+    await command($, 'pane wemotion')
+    const ui = await $.ui.mount(PANE as never)
+    await ui.press({ key: 'update:wemotion' } as never)
+    expect(changes(seen)).toEqual(['plugin marketplace update wemotion', 'plugin update limit-bars@wemotion'])
+    expect(await ui.find({ type: 'Text', text: /↑ limit-bars/ } as never)).toBeFalsy()
+    expect(String((await command($, 'pane nowhere')).text)).toContain('No marketplace "nowhere"')
+    await ui.unmount()
+  })
+
+  test('German', async ($, on) => {
+    world(on, { pane: true, env: { LANG: 'de_DE.UTF-8' } })
+    await $.session.start({ cwd: '/' } as never)
+    expect(String((await command($, '')).text)).toContain('Plugin-Manager geöffnet')
+    const ui = await $.ui.mount(PANE as never)
+    expect(((await ui.find({ type: 'Button', key: 'market:wemotion' } as never)) as Found)?.text).toMatch(/3\/4 installiert.*1 veraltet/)
+    expect(await ui.find({ type: 'Text', text: /für die KI nicht freigegeben/ } as never)).toBeTruthy()
+    await ui.unmount()
   })
 })
 

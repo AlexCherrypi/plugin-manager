@@ -17,9 +17,10 @@ Made for teams where installed plugins quietly fall behind.
 | `switch_source` | Makes a plugin come from another marketplace: installs or enables it there, then disables the source active so far (it stays installed). |
 | `reload` | Schedules `/reload-plugins` for the end of the turn, then sends Claude what is loaded now and its `resumePrompt`, so it carries on. |
 | `note` | Reads or sets a marketplace's note. Claude sets one only when you ask; you get a toast. |
+| `add_marketplace` | Adds a marketplace (`owner/repo` on GitHub, or an https URL) when you ask for it. One Claude added is **not approved** until you approve it, so nothing is installed from it before; you get a toast that says how. |
 
-A short section in the system prompt explains them. Claude never adds or removes a
-marketplace, and never uninstalls: a switch disables the old source.
+A short section in the system prompt explains them. Claude never removes a marketplace,
+and never uninstalls: a switch disables the old source.
 
 ## Hints, unasked
 
@@ -50,6 +51,11 @@ approve it.
 
 Your own `/plugin-manager update <marketplace|plugin>` is never held back.
 
+A marketplace Claude added itself (`add_marketplace`) starts out not approved, whatever
+the default says, until you allow it. One you add (`/plugin-manager add <owner/repo>`, or the
+field in the pane) follows the default. The option `modelAddsMarketplaces` turns adding off
+for Claude.
+
 ## Notes
 
 A note is your instruction for a marketplace; Claude reads it with every status and hint
@@ -63,8 +69,25 @@ and follows it (the plugin does not enforce it).
 
 ## /plugin-manager
 
-`status` (default) · `refresh` · `update [all|<marketplace>|<plugin>[@<marketplace>]]` ·
-`allow|block <marketplace>` · `note <marketplace> [text|-]` · `where` (what is read, and where).
+Alone, it opens **the pane**. *The list* comes first: one row per marketplace with how many
+of its plugins are installed, how many are behind, need a reload or are not installed, and
+under it whether Claude may change plugins there, when it was last fetched and the start of
+your note. A row is one button: click it, press its number, or move to it with Tab or the
+arrows and press Enter. Below the list: **Fetch marketplaces** (`r`), **Update all** (`u`),
+**Reload plugins** (`l`) and a field to **add a marketplace**.
+
+*A marketplace's page* lists its plugins with their state (`✓` current, `↑` behind, `⟳`
+installed but not loaded, `○` disabled, `+` not installed) and has the buttons **Model may
+install and update from here: yes/no** (`m`), **Fetch and update its plugins** (`u`),
+**Install the missing** (`i`) and the note as a field. Esc goes back to the list; on the
+list it closes the pane. Where no surface draws a pane, `/plugin-manager` prints the status.
+
+Mouse clicks reach the pane in a terminal only in fullscreen mode (`"tui": "fullscreen"` in
+the settings); the keys work everywhere.
+
+With a word: `status` (as text) · `refresh` · `update [all|<marketplace>|<plugin>[@<marketplace>]]` ·
+`add <owner/repo|https-url>` · `allow|block <marketplace>` · `note <marketplace> [text|-]` ·
+`pane <marketplace>` (opens its page) · `where` (what is read, and where).
 In English or German (`language`, else Claude Code's language setting, else `LANG`).
 
 ## Options
