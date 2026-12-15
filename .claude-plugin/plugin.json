@@ -1,7 +1,7 @@
 {
   "name": "plugin-manager",
-  "version": "0.5.1",
-  "description": "Lets Claude check on its own whether your marketplaces and plugins are up to date – which version is installed, which the marketplace has, which this session has loaded – update them, install new ones, add a marketplace, switch a plugin to another marketplace and reload the plugins at the end of its turn. Only in marketplaces you approve (Anthropic's is not, by default), following the note you leave per marketplace. /plugin-manager opens a pane with it all.",
+  "version": "0.6.0",
+  "description": "Lets Claude check on its own whether your marketplaces and plugins are up to date – which version is installed, which the marketplace has, which this session has loaded – update them, install new ones, add a marketplace, switch a plugin to another marketplace and reload the plugins at the end of its turn. Only in marketplaces you approve (Anthropic's is not, by default), following the note you leave per marketplace. It also tells Claude when the session runs an older Claude Code than is installed, and lets it restart the session onto the new one at the end of its turn and carry on (background sessions and sessions in tmux). /plugin-manager opens a pane with it all.",
   "author": {
     "name": "AlexCherrypi"
   },
@@ -17,6 +17,18 @@
       "type": "boolean",
       "title": "Let the model add marketplaces",
       "description": "The model may add a marketplace (owner/repo on GitHub or an https URL) when you ask for it. One it added is not approved until you approve it with /plugin-manager allow <marketplace>, so nothing is installed from it before. Off: only you add marketplaces (/plugin-manager add <source>).",
+      "default": true
+    },
+    "allowModelRestart": {
+      "type": "boolean",
+      "title": "Let the model restart the session onto a newer Claude Code",
+      "description": "When this session runs an older Claude Code than is installed, the model may restart it at the end of its turn (a background session through claude respawn, one in a tmux pane by ending it and starting claude --resume there, one in any other terminal by continuing it as a background session) and carry on. Off: it only tells you; /plugin-manager restart does it.",
+      "default": true
+    },
+    "restartIntoBackground": {
+      "type": "boolean",
+      "title": "Let the model move a terminal's session to the background to restart it",
+      "description": "A session in a terminal without tmux cannot come back in that terminal by itself: a restart ends it there and continues it as a background session, and a line in the terminal names claude attach <id>, which opens it again. Off: the model only tells you that a newer Claude Code is installed; /plugin-manager restart still does it.",
       "default": true
     },
     "defaultBlocked": {
@@ -52,6 +64,12 @@
       "type": "string",
       "title": "Claude Code executable (advanced)",
       "description": "The program run for `claude plugin …`. Empty = the one this session runs (CLAUDE_CODE_EXECPATH), else `claude` on the PATH.",
+      "default": ""
+    },
+    "restartArgs": {
+      "type": "string",
+      "title": "Arguments for a restart (advanced)",
+      "description": "What follows `claude --resume <session>` when a session is restarted in its tmux pane or continued as a background session, e.g. --dangerously-skip-permissions. Letters, digits and . _ / @ + : = , - only. Empty = none; the resumed session takes its model and permission mode from the conversation and your settings.",
       "default": ""
     }
   }

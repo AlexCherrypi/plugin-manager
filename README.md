@@ -17,6 +17,7 @@ Made for teams where installed plugins quietly fall behind.
 | `switch_source` | Makes a plugin come from another marketplace: installs or enables it there, then disables the source active so far (it stays installed). |
 | `reload` | Schedules `/reload-plugins` for the end of the turn, then sends Claude what is loaded now and its `resumePrompt`, so it carries on. `what: "skills"` schedules `/reload-skills` instead – it picks up skills added or changed on disk during the session – and `what: "both"` runs the two. |
 | `note` | Reads or sets a marketplace's note. Claude sets one only when you ask; you get a toast. |
+| `restart` | Restarts **this session** onto the newest installed Claude Code at the end of the turn, then sends Claude the version it runs now and its `resumePrompt`, so it carries on. See [Claude Code itself](#claude-code-itself). |
 | `add_marketplace` | Adds a marketplace (`owner/repo` on GitHub, or an https URL) when you ask for it. One Claude added is **not approved** until you approve it, so nothing is installed from it before; you get a toast that says how. |
 
 A short section in the system prompt explains them. Claude never removes a marketplace,
@@ -38,9 +39,54 @@ your prompt, or a single line on a tool result while it works:
 - an approved marketplace was not updated for more than `staleDays` (1) → refresh
 - a marketplace **with a note** offers plugins that are not installed → the note decides
 - another approved marketplace has a newer version of a plugin in use → switch
+- this session runs an older Claude Code than is installed → restart at a quiet point
 
 Nothing pending, no hint. The same finding is not repeated before the interval is over; a
 change made elsewhere (another session updated a plugin) is noticed at your next prompt.
+
+## Claude Code itself
+
+A session that stays open for days or weeks keeps running the Claude Code it was started
+with, while the updater installs newer versions beside it. The plugin compares what the
+session runs with what `claude` on the PATH would start, says so in the status and the
+hints, and gives Claude the tool `restart`:
+
+1. Where nothing newer is installed, it runs `claude update` first (`update: false` skips
+   that). Still nothing newer: nothing is restarted.
+2. The restart is scheduled for the **end of the turn**. A helper process that outlives the
+   session then ends it and starts it again; the conversation is kept.
+3. The new process finds the scheduled restart and sends Claude one message: the version it
+   runs now, and its resume prompt. Claude carries on by itself.
+
+How the session comes back depends on where it runs:
+
+| The session runs … | What happens |
+| --- | --- |
+| as a background session (`claude --bg`, `claude agents`) | `claude respawn <id>`: same id, same place. |
+| in a tmux pane | The process ends and `claude --resume <session>` starts **in the same pane**. Where a shell in the pane started it, the command is typed into that shell. |
+| in any other terminal | Nothing outside the session could start it again in that terminal, so it carries on as a **background session** (`claude --bg --resume <session>`). The terminal returns to its shell, and a line there names `claude attach <id>`, which opens the session again. |
+| without a terminal (the desktop app, an editor, the SDK) | It cannot restart itself: the tool says so and names `claude --resume <session>` for you. Windows: the same. |
+
+A restart starts a new process: background shells, subagents, workflows, monitors and
+timers of the old one end with it. Claude is told to restart at a quiet point and to name
+in its resume prompt what has to be started again. An interrupted turn drops a scheduled
+restart. If the process is still the old one after 90 seconds, Claude gets a message with
+the end of the helper's log (`$TMPDIR/claude-restart-<session>.log`) and its resume prompt.
+A restart that did not change the version (the updated program is not the one that starts
+the session) is said once and not suggested again.
+
+The process that is ended must be this session's beyond doubt: the plugin takes it from
+`claude agents --json` by the session's id, or from the tmux pane – never from `CLAUDE_PID`
+alone, which a session started from inside another session inherits.
+
+`/plugin-manager restart [prompt]` is your own restart: at once when Claude is idle, also
+where nothing newer is installed, and with no message afterwards unless you give a prompt.
+
+Options: `allowModelRestart` (true) – off, Claude only tells you that a newer Claude Code is
+installed. `restartIntoBackground` (true) – off, Claude does not move a session in a plain
+terminal to the background by itself; your own `/plugin-manager restart` still does.
+`restartArgs` – what follows `--resume <session>`, for sessions you start with flags the
+conversation does not carry (e.g. `--dangerously-skip-permissions`).
 
 ## Accounts and their libraries
 
@@ -119,13 +165,15 @@ the settings); the keys work everywhere.
 
 With a word: `status` (as text) · `refresh` · `update [all|<marketplace>|<plugin>[@<marketplace>]]` ·
 `add <owner/repo|https-url>` · `allow|block <marketplace>` · `note <marketplace> [text|-]` ·
-`pane <marketplace>` (opens its page) · `where` (what is read, and where).
+`pane <marketplace>` (opens its page) · `restart [prompt]` (restarts this session onto the
+installed Claude Code) · `where` (what is read, and where).
 In English or German (`language`, else Claude Code's language setting, else `LANG`).
 
 ## Options
 
 `allowModelChanges` (true) · `defaultBlocked` · `staleDays` (1) · `hintIntervalMinutes`
-(60, 0 = off) · `language` (auto) · `claudePath` (advanced).
+(60, 0 = off) · `allowModelRestart` (true) · `restartIntoBackground` (true) · `restartArgs` ·
+`language` (auto) · `claudePath` (advanced).
 
 ## How it works
 
