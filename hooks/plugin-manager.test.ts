@@ -20,6 +20,8 @@ const SHA = {
 }
 
 type WorldOpts = {
+  // The session's id; restarts need one shaped like a real id.
+  session?: string
   env?: Record<string, string>
   store?: Record<string, unknown>
   // No in-use markers in the cache (another build, another system).
@@ -107,6 +109,21 @@ function world(on: On, opts: WorldOpts = {}) {
     } as Record<string, boolean>,
     // commit -> the version that commit's plugin.json names
     versions: { [SHA.barsNew]: '0.6.0', [SHA.ctm14]: '0.14.0', [SHA.ctm16]: '0.16.0' } as Record<string, string>,
+    stored: { ...opts.store } as Record<string, unknown>,
+    // Claude Code itself: what this session runs, what `claude --version` names, what
+    // `claude update` installs, how the session is hosted, and the helper a restart started.
+    engine: {
+      running: '2.1.346',
+      installed: '2.1.346',
+      afterUpdate: null as string | null,
+      tty: '??', // what `ps -o tty=` prints for the session's process: ?? = no terminal
+      launch: '', // the command that starts the helper
+      agents: [] as unknown[],
+      panePid: '',
+      ppid: '',
+      runs: [] as string[],
+      script: '',
+    },
     // What `claude plugin list --json` answers.
     list: [] as unknown[],
     // verb -> what the CLI says as it fails
@@ -134,7 +151,17 @@ function world(on: On, opts: WorldOpts = {}) {
   }
 
   mock.env(on, { HOME: '/home/u', CLAUDE_PID: PID, LANG: 'en_US.UTF-8', ...opts.env })
-  mock.store(on, opts.store)
+  // The store, held here so the tests can read what the plugin kept.
+  on('store.get', (_$, e) => ({ value: seen.stored[(e as unknown as { key: string }).key] }) as never)
+  on('store.set', (_$, e) => {
+    const s = e as unknown as { key: string; value: unknown }
+    seen.stored[s.key] = s.value
+    return { value: undefined } as never
+  })
+  on('store.delete', (_$, e) => {
+    delete seen.stored[(e as unknown as { key: string }).key]
+    return { value: undefined } as never
+  })
   const clock = mock.clock(on, { now: NOW })
   const missing = (path: string) => Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' })
   const isDir = (path: string) => [...files.keys()].some(k => k.startsWith(`${path}/`))
@@ -153,13 +180,36 @@ function world(on: On, opts: WorldOpts = {}) {
     return { value: [...names].map(name => ({ name, kind: isDir(`${e.path}/${name}`) ? 'dir' : 'file', size: 1, mtimeMs: 1, isLink: false })) } as never
   })
   on('settings.read', () => ({ value: { enabledPlugins: { ...seen.enabled } } }) as never)
-  on('session.id', () => ({ value: 'sess-1' }) as never)
+  on('session.id', () => ({ value: opts.session ?? 'sess-1' }) as never)
+  on('session.version', () => ({ value: { version: seen.engine.running } }) as never)
+  on('session.cwd', () => ({ value: '/work' }) as never)
 
   // `claude plugin …`, changing the files as the real CLI does.
   on('process.run', async (_$, e) => {
+    const done = (exitCode: number, stdout = '', stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } }) as never
+    // Claude Code itself and what a restart looks at: kept apart from the plugin commands.
+    const eng = seen.engine
+    const [exe = '', first = ''] = e.argv
+    if (exe === 'claude' && first === '--version') return done(0, `${eng.installed} (Claude Code)\n`)
+    if (exe === 'claude' && first === 'agents') return done(0, JSON.stringify(eng.agents))
+    if (exe === 'claude' && first === 'update') {
+      eng.runs.push('claude update')
+      if (!eng.afterUpdate) return done(0, `Claude Code is up to date (${eng.installed})`)
+      eng.installed = eng.afterUpdate
+      return done(0, `Successfully updated to version ${eng.installed}`)
+    }
+    if (exe === 'tmux' && e.argv[1] !== '-S') return done(1, '', 'tmux called without its server')
+    if (exe === 'tmux') return eng.panePid ? done(0, `${eng.panePid}\n`) : done(1, '', 'no server running')
+    if (exe === 'ps') return done(0, e.argv[2] === 'tty=' ? `${eng.tty}\n` : ` ${eng.ppid}\n`)
+    if (exe === 'sh') {
+      if (String(e.argv[2]).startsWith('command -v')) return done(0, '/usr/local/bin/claude\n')
+      eng.runs.push('helper')
+      eng.launch = String(e.argv[2] ?? '')
+      eng.script = String(e.argv[4] ?? '')
+      return done(0)
+    }
     await seen.onRun?.(_$, e.argv)
     seen.commands.push([...e.argv])
-    const done = (exitCode: number, stdout = '', stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } }) as never
     const [, , verb = '', a = '', b = ''] = e.argv
     const failure = seen.fail.get(verb)
     if (failure !== undefined) return done(1, '', failure)
@@ -1016,3 +1066,266 @@ describe('accounts and their libraries', () => {
     await ui.unmount()
   })
 })
+
+describe('Claude Code itself', () => {
+  const SESSION = '0a1b2c3d-1111-2222-3333-444455556666'
+  const TMUX = { TMUX: '/tmp/tmux-501/default,1,0', TMUX_PANE: '%3' }
+  const restartKey = `restart:${SESSION}`
+
+  test('the status says when the session runs an older Claude Code than is installed', async ($, on) => {
+    const { seen } = world(on)
+    expect(String((await call($, 'status')).result)).toContain('Claude Code: 2.1.346, as installed.')
+    seen.engine.installed = '2.1.347'
+    expect(String((await call($, 'status')).result)).toContain(
+      'Claude Code: this session runs 2.1.346, installed is 2.1.347 → mcp__plugin-manager__restart restarts this session onto it',
+    )
+    expect((await command($, 'status')).text).toContain('Claude Code: this session runs 2.1.346, installed is 2.1.347 – /plugin-manager restart')
+  })
+
+  test('a hint on the prompt names it, with the tool', async ($, on) => {
+    const { seen } = world(on, { allCurrent: true })
+    seen.engine.installed = '2.1.347'
+    const context = (await prompt($)).join('\n')
+    expect(context).toContain('- Claude Code itself: this session runs 2.1.346, installed is 2.1.347. mcp__plugin-manager__restart restarts this session')
+  })
+
+  test('in a tmux pane: the restart runs after the turn, from a helper that ends the process and resumes the session there', async ($, on) => {
+    const { seen, clock } = world(on, { session: SESSION, env: TMUX })
+    seen.engine.installed = '2.1.347'
+    seen.engine.panePid = PID
+    const r = await call($, 'restart', { resumePrompt: 'Go on with step 4; start the dev server again.' })
+    expect(String(r.result)).toContain('Scheduled: once this turn has ended, this session restarts onto Claude Code 2.1.347 (it runs 2.1.346;')
+    expect(String(r.result)).toContain('in the same tmux pane %3')
+    // Something newer is installed already: no `claude update`, and nothing runs mid-turn.
+    expect(seen.engine.runs).toEqual([])
+    expect(seen.stored[restartKey]).toMatchObject({ session: SESSION, pid: PID, from: '2.1.346', to: '2.1.347', stage: 'scheduled' })
+
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.engine.runs).toEqual(['helper'])
+    expect(seen.engine.script).toContain(`PID='${PID}'`)
+    expect(seen.engine.script).toContain("SOCK='/tmp/tmux-501/default'")
+    expect(seen.engine.script).toContain('tm set-option -p -t "$PANE" remain-on-exit on')
+    expect(seen.engine.script).toContain('kill -TERM "$PID"')
+    expect(seen.engine.script).toContain(`CMD='exec '\\''/usr/local/bin/claude'\\'' --resume '\\''${SESSION}'\\'''`)
+    expect(seen.engine.script).toContain('tm respawn-pane -t "$PANE" -c "$CWD" "$CMD"')
+    expect(seen.stored[restartKey]).toMatchObject({ stage: 'running' })
+    // The old process sends nothing: the new one does.
+    expect(seen.prompts).toEqual([])
+  })
+
+  test('the new process finds the restart and sends the resume prompt, once', async ($, on) => {
+    const job = { session: SESSION, pid: '1111', resumePrompt: 'Go on with step 4.', at: NOW - 5_000, from: '2.1.346', to: '2.1.347', stage: 'running', log: '/tmp/x.log' }
+    const { seen, clock } = world(on, { session: SESSION, store: { [restartKey]: job } })
+    seen.engine.running = '2.1.347'
+    seen.engine.installed = '2.1.347'
+    await $.session.start({ cwd: '/', source: 'resume' } as never)
+    expect(seen.prompts).toEqual([])
+    await clock.advance(4_000)
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.prompts[0]).toContain('[Plugin manager] This session was restarted as you scheduled: Claude Code 2.1.346 → 2.1.347.')
+    expect(seen.prompts[0]).toContain('--- Your resume prompt ---\nGo on with step 4.')
+    expect(seen.stored[restartKey]).toBeUndefined()
+    await $.session.start({ cwd: '/', source: 'resume' } as never)
+    await clock.advance(4_000)
+    expect(seen.prompts).toHaveLength(1)
+  })
+
+  test('a restart that left the session on the old version is said so, and not hinted again', async ($, on) => {
+    const job = { session: SESSION, pid: '1111', resumePrompt: 'Go on.', at: NOW - 5_000, from: '2.1.346', to: '2.1.347', stage: 'running', log: '/tmp/x.log' }
+    const { seen, clock } = world(on, { session: SESSION, allCurrent: true, store: { [restartKey]: job } })
+    seen.engine.installed = '2.1.347'
+    await $.session.start({ cwd: '/', source: 'resume' } as never)
+    await clock.advance(4_000)
+    expect(seen.prompts[0]).toContain('but it runs Claude Code 2.1.346 as before although 2.1.347 is installed')
+    expect((await prompt($)).join('\n')).not.toContain('Claude Code itself')
+    expect(String((await call($, 'status')).result)).toContain('a restart did not change that')
+  })
+
+  test('nothing newer installed: claude update runs first; still nothing newer, nothing is scheduled', async ($, on) => {
+    const { seen, clock } = world(on, { session: SESSION, env: TMUX })
+    seen.engine.panePid = PID
+    const r = await call($, 'restart')
+    expect(seen.engine.runs).toEqual(['claude update'])
+    expect(String(r.result)).toContain('claude update: Claude Code is up to date (2.1.346)')
+    expect(String(r.result)).toContain('nothing newer to restart onto, so nothing was scheduled')
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.engine.runs).toEqual(['claude update'])
+    expect(seen.stored[restartKey]).toBeUndefined()
+  })
+
+  test('claude update installs something newer: the restart is scheduled; update=false does not run it', async ($, on) => {
+    const { seen } = world(on, { session: SESSION, env: TMUX })
+    seen.engine.panePid = PID
+    seen.engine.afterUpdate = '2.1.348'
+    expect(String((await call($, 'restart', { update: false })).result)).toContain('nothing newer to restart onto')
+    expect(seen.engine.runs).toEqual([])
+    const r = await call($, 'restart')
+    expect(seen.engine.runs).toEqual(['claude update'])
+    expect(String(r.result)).toContain('this session restarts onto Claude Code 2.1.348 (it runs 2.1.346;')
+  })
+
+  test('a background session restarts through claude respawn', async ($, on) => {
+    const { seen, clock } = world(on, { session: SESSION })
+    seen.engine.installed = '2.1.347'
+    seen.engine.agents = [{ pid: 7, kind: 'background', id: 'aaaa1111', sessionId: 'another' }, { pid: 5151, kind: 'background', id: '590c82aa', sessionId: SESSION }]
+    expect(String((await call($, 'restart')).result)).toContain('claude respawn 590c82aa')
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.engine.script).toContain(`"$EXE" respawn '590c82aa'`)
+    // `claude respawn` ends the session's process group: the helper runs in a session of its own.
+    expect(seen.engine.launch).toContain('setsid sh -c "$1"')
+    expect(seen.engine.launch).toContain('POSIX::setsid()')
+    expect(seen.engine.script).not.toContain('kill -TERM')
+  })
+
+  test('claude started from a shell in the pane: the command is typed into that shell', async ($, on) => {
+    const { seen, clock } = world(on, { session: SESSION, env: TMUX })
+    seen.engine.installed = '2.1.347'
+    seen.engine.panePid = '900'
+    seen.engine.ppid = '900'
+    seen.engine.agents = [{ pid: 5151, kind: 'interactive', sessionId: SESSION }]
+    expect(String((await call($, 'restart')).result)).toContain('typed into the shell of the tmux pane %3')
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.engine.script).toContain('tm send-keys -t "$PANE" -l "$CMD"')
+    expect(seen.engine.script).toContain("PID='5151'")
+    expect(seen.engine.script).not.toContain('respawn-pane')
+  })
+
+  test('a session started from another session\'s shell inherits that one\'s CLAUDE_PID: the listing names the right process, or nothing is ended', async ($, on) => {
+    // CLAUDE_PID in the environment (4242) is the other session's; this one runs as 5151.
+    const { seen, clock } = world(on, { session: SESSION, env: TMUX })
+    seen.engine.installed = '2.1.347'
+    seen.engine.panePid = '5151'
+    // Not listed: the pane runs another process than the environment names, so nothing is scheduled.
+    expect(String((await call($, 'restart')).result)).toContain('This session cannot restart itself: its tmux pane %3 runs process 5151, which is neither this session (process 4242)')
+    seen.engine.agents = [{ pid: Number(PID), kind: 'interactive', sessionId: 'the-other-session' }, { pid: 5151, kind: 'interactive', sessionId: SESSION }]
+    expect(String((await call($, 'restart')).result)).toContain('Scheduled: once this turn has ended')
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.engine.script).toContain("PID='5151'")
+    expect(seen.engine.script).not.toContain(`PID='${PID}'`)
+  })
+
+  test('in a terminal without tmux: the process ends and the session carries on in the background, with a line in the terminal', async ($, on) => {
+    const { seen, clock } = world(on, { session: SESSION })
+    seen.engine.installed = '2.1.347'
+    seen.engine.tty = 'ttys004'
+    seen.engine.agents = [{ pid: 5151, kind: 'interactive', sessionId: SESSION }]
+    const r = String((await call($, 'restart')).result)
+    expect(r).toContain('carries on as a background session (claude --bg --resume)')
+    expect(r).toContain('`claude attach <id>`')
+    expect(seen.stored[restartKey]).toMatchObject({ takeover: true, pid: '5151' })
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    const script = seen.engine.script
+    expect(script).toContain("PID='5151'")
+    expect(script).toContain("TTY='/dev/ttys004'")
+    expect(script).toContain('kill -TERM "$PID"')
+    expect(script).toContain(`OUT=$('/usr/local/bin/claude' --bg --resume '${SESSION}' 2>&1)`)
+    expect(script).toContain("Open it here again with: claude attach '\"$ID\"''")
+    expect(script).not.toContain('SOCK=')
+    // The helper waits for the old process before it resumes: a session still running would be copied.
+    expect(script.indexOf('while kill -0 "$PID"')).toBeLessThan(script.indexOf('OUT=$('))
+  })
+
+  test('the new background process says where the session went', async ($, on) => {
+    const job = { session: SESSION, pid: '1111', resumePrompt: 'Go on.', at: NOW - 5_000, from: '2.1.346', to: '2.1.347', stage: 'running', log: '/tmp/x.log', takeover: true }
+    const { seen, clock } = world(on, { session: SESSION, store: { [restartKey]: job } })
+    seen.engine.running = '2.1.347'
+    seen.engine.installed = '2.1.347'
+    seen.engine.agents = [{ pid: 6262, kind: 'background', id: '0a1b2c3d', sessionId: SESSION }]
+    await $.session.start({ cwd: '/', source: 'resume' } as never)
+    await clock.advance(4_000)
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.prompts[0]).toContain('it now runs as a background session (id 0a1b2c3d)')
+    expect(seen.prompts[0]).toContain('`claude attach 0a1b2c3d` opens it again')
+  })
+
+  test('the user keeps the model from moving a terminal\'s session to the background; their own command still does', { options: { restartIntoBackground: false } }, async ($, on) => {
+    const { seen, clock } = world(on, { session: SESSION })
+    seen.engine.installed = '2.1.347'
+    seen.engine.tty = 'ttys004'
+    seen.engine.agents = [{ pid: 5151, kind: 'interactive', sessionId: SESSION }]
+    const r = String((await call($, 'restart')).result)
+    expect(r).toContain('This session cannot restart itself')
+    expect(r).toContain('option restartIntoBackground')
+    expect(seen.stored[restartKey]).toBeUndefined()
+    const mine = await command($, 'restart')
+    expect(mine.text).toContain('This session restarts onto Claude Code 2.1.347')
+    expect(mine.text).toContain('claude attach <id>')
+    await clock.advance(2_000)
+    expect(seen.engine.script).toContain('--bg --resume')
+  })
+
+  test('a session without a terminal (an app or an editor hosts it): nothing is scheduled, the command for the user is named', async ($, on) => {
+    const { seen, clock } = world(on, { session: SESSION })
+    seen.engine.installed = '2.1.347'
+    seen.engine.agents = [{ pid: 5151, kind: 'interactive', sessionId: SESSION }]
+    const r = await call($, 'restart')
+    expect(String(r.result)).toContain('This session cannot restart itself: it is neither a background session nor hosted in a tmux pane, and it does not run in a terminal')
+    expect(String(r.result)).toContain(`\`claude --resume ${SESSION}\``)
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.engine.runs).toEqual([])
+  })
+
+  test('a session the listing does not name: its process is not known for sure, so nothing is ended', async ($, on) => {
+    const { seen, clock } = world(on, { session: SESSION })
+    seen.engine.installed = '2.1.347'
+    seen.engine.tty = 'ttys004'
+    const r = await call($, 'restart')
+    expect(String(r.result)).toContain('This session cannot restart itself: it is neither a background session nor hosted in a tmux pane, and `claude agents` does not list this session')
+    expect(String(r.result)).toContain(`\`claude --resume ${SESSION}\``)
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.engine.runs).toEqual([])
+  })
+
+  test('the process is still there after the watch: the model is told, with its resume prompt', async ($, on) => {
+    const { seen, clock } = world(on, { session: SESSION, env: TMUX })
+    seen.engine.installed = '2.1.347'
+    seen.engine.panePid = PID
+    await call($, 'restart', { resumePrompt: 'Go on with step 4.' })
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.prompts).toEqual([])
+    await clock.advance(95_000)
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.prompts[0]).toContain('[Plugin manager] The restart you scheduled did not happen: this process was not ended.')
+    expect(seen.prompts[0]).toContain('--- Your resume prompt ---\nGo on with step 4.')
+    expect(seen.stored[restartKey]).toBeUndefined()
+  })
+
+  test('an interrupted turn drops it; subagents and the option refuse; a reload beside it is moot', async ($, on) => {
+    const { seen, clock } = world(on, { session: SESSION, env: TMUX })
+    seen.engine.installed = '2.1.347'
+    seen.engine.panePid = PID
+    expect((await call($, 'restart', { agentId: 'sub-1' })).deny).toMatch(/main agent/)
+    await call($, 'restart')
+    expect(String((await call($, 'reload')).result)).toContain('Nothing added: a restart of this session is scheduled')
+    await $.turn.complete({ ...(turn as object), isAborted: true } as never)
+    await clock.advance(2_000)
+    expect(seen.engine.runs).toEqual([])
+    expect(seen.stored[restartKey]).toBeUndefined()
+    expect(seen.toasts.join('\n')).toContain('scheduled restart dropped')
+  })
+
+  test('the user turned restarts by the model off', { options: { allowModelRestart: false } }, async ($, on) => {
+    world(on, { session: SESSION, env: TMUX })
+    expect((await call($, 'restart')).deny).toMatch(/option allowModelRestart/)
+  })
+
+  test('/plugin-manager restart: the person\'s own, at once and without a prompt afterwards', async ($, on) => {
+    const { seen, clock } = world(on, { session: SESSION, env: TMUX })
+    seen.engine.panePid = PID
+    const r = await command($, 'restart')
+    expect(r.text).toContain('This session restarts onto Claude Code 2.1.346 (it runs 2.1.346) in a moment.')
+    await clock.advance(2_000)
+    expect(seen.engine.runs).toEqual(['claude update', 'helper'])
+    expect(seen.stored[restartKey]).toMatchObject({ resumePrompt: '', stage: 'running' })
+  })
+})
+

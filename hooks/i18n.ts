@@ -85,6 +85,7 @@ const en = {
     '· allow <marketplace> · block <marketplace> – whether the model may install, update and switch from it\n' +
     '· note <marketplace> [text] – your instructions for it, which the model follows (no text shows the note, - removes it)\n' +
     '· add <owner/repo|https-url> – add a marketplace\n' +
+    '· restart [prompt] – restart this session onto the installed Claude Code (runs claude update first); with a prompt, the model carries on with it\n' +
     '· where – what the plugin reads, and where',
   nameMarket: (known: string | null) => `Name the marketplace${known ? ` (known: ${known})` : ' – none is configured'}.`,
   noMarket: (name: string, known: string | null) => `No marketplace "${name}"${known ? ` (known: ${known})` : ' – none is configured'}.`,
@@ -174,6 +175,23 @@ const en = {
   toastReloadDropped: 'Plugin manager: scheduled reload dropped (turn interrupted)',
   toastReloadFailed: (why: string) => `Plugin manager: plugin reload failed – ${why}`,
   toastSkillsFailed: (why: string) => `Plugin manager: skill reload failed – ${why}`,
+
+  // Claude Code itself
+  actEngineUpdate: 'Running claude update',
+  engineUnknown: (running: string | null, installed: string | null) => `Claude Code: this session runs ${running ?? '?'}; installed: ${installed ?? 'not readable (no claude on the PATH?)'}.`,
+  engineCurrent: (v: string) => `Claude Code: ${v}, as installed.`,
+  enginePending: (running: string, installed: string) => `Claude Code: this session runs ${running}, installed is ${installed} – /plugin-manager restart restarts it onto that.`,
+  restartScheduled: (from: string | null, to: string | null, afterTurn: boolean) =>
+    `This session restarts onto Claude Code ${to ?? '?'} (it runs ${from ?? '?'}) ${afterTurn ? 'once the running turn has ended' : 'in a moment'}. What runs inside this process ends with it.`,
+  restartCannot: (why: string, session: string) => `This session cannot restart itself${why ? `: ${why}` : ''}. End it and start it again with: claude --resume ${session}`,
+  restartTakeover: 'No tmux pane hosts this session, so it carries on as a background session: this terminal returns to the shell, and a line there names the command that opens it again (claude attach <id>).',
+  ttyRestarted: (to: string | null, _session: string, _log: string) => `[plugin-manager] This session was restarted${to ? ` onto Claude Code ${to}` : ''} and carries on in the background. Open it here again with: claude attach %s`,
+  ttyRestartedUnnamed: (to: string | null, _session: string, _log: string) => `[plugin-manager] This session was restarted${to ? ` onto Claude Code ${to}` : ''} and carries on in the background. claude agents lists it, claude attach <id> opens it here again.`,
+  ttyRestartFailed: (_to: string | null, session: string, log: string) => `[plugin-manager] The restart did not work (details: ${log}). Continue the session with: claude --resume ${session}`,
+  toastRestartScheduled: (from: string | null, to: string | null) => `Plugin manager: the model restarts this session at the end of its turn (Claude Code ${from ?? '?'} → ${to ?? '?'})`,
+  toastRestartDropped: 'Plugin manager: scheduled restart dropped (turn interrupted)',
+  toastRestarted: (from: string | null, to: string | null) => `Plugin manager: session restarted (Claude Code ${from ?? '?'} → ${to ?? '?'})`,
+  toastRestartFailed: (why: string) => `Plugin manager: the restart did not happen – ${why}`,
 }
 
 type Messages = typeof en
@@ -251,6 +269,7 @@ const de: Partial<Messages> = {
     '· allow <Marketplace> · block <Marketplace> – ob das Modell daraus installieren, aktualisieren und wechseln darf\n' +
     '· note <Marketplace> [Text] – deine Anweisungen dazu, die das Modell befolgt (ohne Text: Notiz zeigen, - entfernt sie)\n' +
     '· add <owner/repo|https-Adresse> – einen Marketplace hinzufügen\n' +
+    '· restart [Prompt] – diese Sitzung auf dem installierten Claude Code neu starten (vorher claude update); mit Prompt macht das Modell damit weiter\n' +
     '· where – was das Plugin liest und wo',
   nameMarket: known => `Nenne den Marketplace${known ? ` (bekannt: ${known})` : ' – es ist keiner eingerichtet'}.`,
   noMarket: (name, known) => `Kein Marketplace „${name}“${known ? ` (bekannt: ${known})` : ' – es ist keiner eingerichtet'}.`,
@@ -338,6 +357,22 @@ const de: Partial<Messages> = {
   toastReloadDropped: 'Plugin-Manager: geplanter Reload verworfen (Turn unterbrochen)',
   toastReloadFailed: why => `Plugin-Manager: Plugin-Reload fehlgeschlagen – ${why}`,
   toastSkillsFailed: why => `Plugin-Manager: Skill-Reload fehlgeschlagen – ${why}`,
+
+  actEngineUpdate: 'claude update läuft',
+  engineUnknown: (running, installed) => `Claude Code: Diese Sitzung läuft auf ${running ?? '?'}; installiert: ${installed ?? 'nicht lesbar (kein claude im PATH?)'}.`,
+  engineCurrent: v => `Claude Code: ${v}, wie installiert.`,
+  enginePending: (running, installed) => `Claude Code: Diese Sitzung läuft auf ${running}, installiert ist ${installed} – /plugin-manager restart startet sie darauf neu.`,
+  restartScheduled: (from, to, afterTurn) =>
+    `Diese Sitzung startet auf Claude Code ${to ?? '?'} neu (sie läuft auf ${from ?? '?'}), ${afterTurn ? 'sobald der laufende Turn zu Ende ist' : 'gleich'}. Was in diesem Prozess läuft, endet mit ihm.`,
+  restartCannot: (why, session) => `Diese Sitzung kann sich nicht selbst neu starten${why ? `: ${why}` : ''}. Beende sie und starte sie neu mit: claude --resume ${session}`,
+  restartTakeover: 'Kein tmux-Pane hostet diese Sitzung, deshalb läuft sie als Hintergrund-Sitzung weiter: Dieses Terminal fällt in die Shell zurück, und eine Zeile dort nennt den Befehl, der sie wieder öffnet (claude attach <id>).',
+  ttyRestarted: (to, _session, _log) => `[plugin-manager] Diese Sitzung wurde neu gestartet${to ? ` (Claude Code ${to})` : ''} und läuft im Hintergrund weiter. Hier wieder öffnen mit: claude attach %s`,
+  ttyRestartedUnnamed: (to, _session, _log) => `[plugin-manager] Diese Sitzung wurde neu gestartet${to ? ` (Claude Code ${to})` : ''} und läuft im Hintergrund weiter. claude agents listet sie, claude attach <id> öffnet sie hier wieder.`,
+  ttyRestartFailed: (_to, session, log) => `[plugin-manager] Der Neustart hat nicht geklappt (Näheres: ${log}). Sitzung fortsetzen mit: claude --resume ${session}`,
+  toastRestartScheduled: (from, to) => `Plugin-Manager: Das Modell startet diese Sitzung am Ende seines Turns neu (Claude Code ${from ?? '?'} → ${to ?? '?'})`,
+  toastRestartDropped: 'Plugin-Manager: geplanter Neustart verworfen (Turn unterbrochen)',
+  toastRestarted: (from, to) => `Plugin-Manager: Sitzung neu gestartet (Claude Code ${from ?? '?'} → ${to ?? '?'})`,
+  toastRestartFailed: why => `Plugin-Manager: Der Neustart fand nicht statt – ${why}`,
 }
 
 const TABLES: Record<Lang, Partial<Messages>> = { en, de }
